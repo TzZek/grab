@@ -36,12 +36,6 @@ def load_video_metadata(media_path: Path) -> dict:
                 return json.loads(c.read_text())
             except (json.JSONDecodeError, OSError):
                 continue
-
-    for f in media_path.parent.glob("*.info.json"):
-        try:
-            return json.loads(f.read_text())
-        except (json.JSONDecodeError, OSError):
-            continue
     return {}
 
 

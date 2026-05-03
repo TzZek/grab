@@ -124,6 +124,8 @@ grab gif video.mp4 --fps 10 --width 320
 grab --batch urls.txt -p discord
 ```
 
+JSON output keeps `path` as the saved file and also includes `folder_path`, so you can choose whether to open the file itself or just its containing folder. Related file fields such as `text_path`, `srt_path`, and `json_path` get matching `*_folder_path` entries.
+
 ### Transcribe
 
 Extract speech-to-text from videos. Tries free subtitle extraction first, falls back to local whisper models.

@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log
-from grab.util import format_duration, sanitize_filename
+from grab.util import add_folder_paths, format_duration, sanitize_filename
 
 _HEADERS = {"User-Agent": "Mozilla/5.0"}
 
@@ -33,7 +33,8 @@ class PodcastInfo:
     date: str
 
     def to_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v}
+        data = {k: v for k, v in asdict(self).items() if v}
+        return add_folder_paths(data, "path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)

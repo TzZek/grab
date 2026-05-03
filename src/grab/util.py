@@ -59,6 +59,28 @@ def parse_srt(srt_text: str) -> str:
     return " ".join(lines)
 
 
+def add_folder_paths(data: dict, *path_keys: str) -> dict:
+    """Add containing-folder fields for local path entries in a result dict."""
+    for key in path_keys:
+        value = data.get(key)
+        if not value:
+            continue
+
+        resolved = Path(value).expanduser().resolve()
+        data[key] = str(resolved)
+
+        if key == "path":
+            folder_key = "folder_path"
+        elif key.endswith("_path"):
+            folder_key = f"{key[:-5]}_folder_path"
+        else:
+            folder_key = f"{key}_folder_path"
+
+        data[folder_key] = str(resolved.parent)
+
+    return data
+
+
 @contextmanager
 def temp_dir(prefix: str = "grab_") -> Iterator[Path]:
     """Create a temporary directory that is cleaned up on exit."""

@@ -14,11 +14,13 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
+import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
 from grab import log, vlog
-from grab.util import parse_srt
+from grab.util import add_folder_paths, parse_srt
 
 DEFAULT_PROMPT = """/no_think
 You are summarizing a video transcript into a thorough reference note.
@@ -190,10 +192,72 @@ class SummaryInfo:
         d = {k: v for k, v in asdict(self).items() if v is not None}
         if not d.get("tags"):
             d.pop("tags", None)
-        return d
+        return add_folder_paths(d, "path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Streaming progress
+# ---------------------------------------------------------------------------
+
+class _StreamProgress:
+    """Live status line on stderr while an LLM streams tokens.
+
+    A daemon thread refreshes a single carriage-return line every ~0.2s with
+    elapsed time, token count, and tokens/sec. Before the first chunk arrives
+    it shows a "warming up" tick so the user knows the model is loading
+    rather than the process having hung. When stderr is not a TTY the live
+    line is suppressed, but a single final summary line is still emitted so
+    logs/CI output retain the timing record.
+    """
+
+    INTERVAL = 0.2
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.tokens = 0
+        self.chars = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._tty = sys.stderr.isatty()
+
+    def begin(self) -> None:
+        if self._tty:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def update(self, text: str) -> None:
+        if text:
+            self.tokens += 1
+            self.chars += len(text)
+
+    def end(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._tty:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+        elapsed = time.monotonic() - self.start
+        if self.tokens > 0:
+            rate = self.tokens / elapsed if elapsed > 0 else 0.0
+            log(f"streamed: {self.tokens} tokens in {elapsed:.1f}s ({rate:.1f} tok/s)")
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.INTERVAL):
+            self._render()
+
+    def _render(self) -> None:
+        elapsed = time.monotonic() - self.start
+        if self.tokens == 0:
+            msg = f"  [warming up... {elapsed:.1f}s]"
+        else:
+            rate = self.tokens / elapsed if elapsed > 0 else 0.0
+            msg = f"  [{self.tokens} tokens, {elapsed:.1f}s, {rate:.1f} tok/s]"
+        sys.stderr.write(f"\r\033[K{msg}")
+        sys.stderr.flush()
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +271,23 @@ def _summarize_ollama(text: str, model: str, prompt: str, **_) -> str:
         raise RuntimeError("ollama not installed. Install: pip install ollama")
     model = model or "llama3.2"
     log(f"summarizing with ollama ({model})...")
-    resp = ollama.chat(model=model, messages=[{"role": "user", "content": prompt.format(text=text)}])
-    return resp["message"]["content"]
+    progress = _StreamProgress()
+    progress.begin()
+    parts: list[str] = []
+    try:
+        stream = ollama.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            stream=True,
+        )
+        for chunk in stream:
+            content = chunk.get("message", {}).get("content", "")
+            if content:
+                parts.append(content)
+                progress.update(content)
+    finally:
+        progress.end()
+    return "".join(parts)
 
 
 def _summarize_anthropic(text: str, model: str, prompt: str, **_) -> str:
@@ -219,8 +298,21 @@ def _summarize_anthropic(text: str, model: str, prompt: str, **_) -> str:
     model = model or "claude-sonnet-4-20250514"
     log(f"summarizing with anthropic ({model})...")
     client = anthropic.Anthropic()
-    resp = client.messages.create(model=model, max_tokens=4096, messages=[{"role": "user", "content": prompt.format(text=text)}])
-    return resp.content[0].text
+    progress = _StreamProgress()
+    progress.begin()
+    parts: list[str] = []
+    try:
+        with client.messages.stream(
+            model=model, max_tokens=4096,
+            messages=[{"role": "user", "content": prompt.format(text=text)}],
+        ) as stream:
+            for delta in stream.text_stream:
+                if delta:
+                    parts.append(delta)
+                    progress.update(delta)
+    finally:
+        progress.end()
+    return "".join(parts)
 
 
 def _summarize_openai(text: str, model: str, prompt: str, **_) -> str:
@@ -231,8 +323,23 @@ def _summarize_openai(text: str, model: str, prompt: str, **_) -> str:
     model = model or "gpt-4o-mini"
     log(f"summarizing with openai ({model})...")
     client = openai.OpenAI()
-    resp = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt.format(text=text)}])
-    return resp.choices[0].message.content
+    progress = _StreamProgress()
+    progress.begin()
+    parts: list[str] = []
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            if delta:
+                parts.append(delta)
+                progress.update(delta)
+    finally:
+        progress.end()
+    return "".join(parts)
 
 
 def _summarize_openai_compatible(text: str, model: str, prompt: str, api_base: str = "", api_key: str = "", **_) -> str:
@@ -244,8 +351,23 @@ def _summarize_openai_compatible(text: str, model: str, prompt: str, api_base: s
     model = model or "default"
     log(f"summarizing with openai-compatible ({base_url}, {model})...")
     client = openai.OpenAI(base_url=base_url, api_key=api_key or "not-needed")
-    resp = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt.format(text=text)}])
-    return resp.choices[0].message.content
+    progress = _StreamProgress()
+    progress.begin()
+    parts: list[str] = []
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            if delta:
+                parts.append(delta)
+                progress.update(delta)
+    finally:
+        progress.end()
+    return "".join(parts)
 
 
 # ---------------------------------------------------------------------------

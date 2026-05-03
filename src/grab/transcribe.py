@@ -19,7 +19,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 
 from grab import log
-from grab.util import parse_srt
+from grab.util import add_folder_paths, parse_srt
 
 
 @dataclass
@@ -31,7 +31,8 @@ class TranscriptInfo:
     json_path: str | None = None
 
     def to_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        data = {k: v for k, v in asdict(self).items() if v is not None}
+        return add_folder_paths(data, "srt_path", "json_path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)
@@ -96,7 +97,8 @@ def _get_url_from_sidecar(input_path: Path) -> str | None:
     return None
 
 
-def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str) -> TranscriptInfo | None:
+def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
+                           stem: str = "subs") -> TranscriptInfo | None:
     url = url_or_path
     if os.path.exists(url_or_path):
         url = _get_url_from_sidecar(Path(url_or_path))
@@ -104,24 +106,27 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str) ->
             return None
 
     lang = language or "en"
-    # Only grab manual/professional subs, not auto-generated garbage
-    cmd = ["yt-dlp", "--write-subs", "--sub-lang", lang,
-           "--sub-format", "srt", "--skip-download", "-o", str(output_dir / "subs"), url]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except FileNotFoundError:
-        return None
-    if result.returncode != 0:
-        return None
+    # Use a temp dir so stale subtitle files from previous runs can't leak
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="grab_subs_") as tmp:
+        tmp_dir = Path(tmp)
+        cmd = ["yt-dlp", "--write-subs", "--sub-lang", lang,
+               "--sub-format", "srt", "--skip-download", "-o", str(tmp_dir / "subs"), url]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        except FileNotFoundError:
+            return None
+        if result.returncode != 0:
+            return None
 
-    for ext in (f".{lang}.srt", f".{lang}.vtt"):
-        srt_path = output_dir / f"subs{ext}"
-        if srt_path.exists():
-            text = parse_srt(srt_path.read_text())
-            final = srt_path.with_suffix(".srt")
-            if srt_path != final:
-                srt_path.rename(final)
-            return TranscriptInfo(text=text, source="ytdlp-subs", language=lang, srt_path=str(final))
+        for ext in (f".{lang}.srt", f".{lang}.vtt"):
+            srt_path = tmp_dir / f"subs{ext}"
+            if srt_path.exists():
+                text = parse_srt(srt_path.read_text())
+                import shutil
+                final = output_dir / f"{stem}.srt"
+                shutil.copy2(srt_path, final)
+                return TranscriptInfo(text=text, source="ytdlp-subs", language=lang, srt_path=str(final))
     return None
 
 
@@ -223,7 +228,8 @@ def transcribe(
         output_dir.mkdir(parents=True, exist_ok=True)
 
     if try_subs_first:
-        result = _transcribe_ytdlp_subs(url or str(input_path), output_dir, language or "en")
+        result = _transcribe_ytdlp_subs(url or str(input_path), output_dir, language or "en",
+                                        stem=input_path.stem)
         if result:
             log(f"transcript extracted from subtitles ({result.language})")
             return result

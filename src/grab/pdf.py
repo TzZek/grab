@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log
+from grab.util import add_folder_paths
 
 
 @dataclass
@@ -33,7 +34,7 @@ class PDFInfo:
         d = {k: v for k, v in asdict(self).items() if v is not None}
         d.pop("text", None)  # don't dump full text in JSON output
         d["text_chars"] = len(self.text)
-        return d
+        return add_folder_paths(d, "path", "text_path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)

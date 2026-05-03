@@ -68,14 +68,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def make_output_path(url: str, downloaded_path: Path, out_dir: Path, config: dict, ext: str | None = None) -> Path:
-    template = config.get("filename_template", "{source}_{title}_{date}")
+def make_output_path(url: str, downloaded_path: Path, out_dir: Path, config: dict,
+                     ext: str | None = None, username: str | None = None) -> Path:
+    template = config.get("filename_template", "{source}_{username}_{title}_{date}")
     suffix = ext or downloaded_path.suffix
-    name = generate_filename(url, title=downloaded_path.stem, template=template, ext=suffix)
+    name = generate_filename(url, title=downloaded_path.stem, template=template, ext=suffix, username=username)
     return deduplicate(out_dir / name)
 
 
-def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Namespace, config: dict) -> Path:
+def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Namespace, config: dict,
+                   username: str | None = None) -> Path:
     preset_name = args.preset or config.get("default_preset") or None
     if not preset_name or args.no_compress:
         return None
@@ -84,10 +86,10 @@ def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Nam
         log("already within size limit, no compression needed")
         return None
     if is_image(downloaded_path):
-        out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=downloaded_path.suffix)
+        out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=username)
         return Path(resize_image(input_path=downloaded_path, output_path=out, max_bytes=preset.max_bytes,
                                  max_width=preset.max_width, max_height=preset.max_height).path)
-    out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=".mp4")
+    out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=".mp4", username=username)
     return Path(compress(input_path=downloaded_path, preset=preset, output_path=out).path)
 
 
@@ -228,6 +230,54 @@ def run_podcast(url: str, args: argparse.Namespace, config: dict) -> None:
         log(f"podcast: {pod_info.title or url}")
 
 
+def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace, config: dict) -> None:
+    """Handle gallery/carousel downloads (multiple images/videos)."""
+    import json as json_mod
+    # All items share the same uploader
+    uploader = items[0].uploader if items else None
+    results = []
+    for i, info in enumerate(items):
+        downloaded_path = Path(info.path)
+        suffix_num = f"_{i+1}" if len(items) > 1 else ""
+
+        if is_image(downloaded_path):
+            # Images: resize if preset requires it, keep as image
+            preset_name = args.preset or config.get("default_preset") or None
+            if preset_name and not args.no_compress:
+                preset = resolve_preset(preset_name)
+                if info.size_bytes > preset.max_bytes:
+                    out = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
+                    out = out.with_stem(out.stem + suffix_num) if suffix_num else out
+                    final_path = Path(resize_image(input_path=downloaded_path, output_path=out,
+                                                   max_bytes=preset.max_bytes,
+                                                   max_width=preset.max_width,
+                                                   max_height=preset.max_height).path)
+                else:
+                    final_path = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
+                    final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
+                    shutil.copy2(downloaded_path, final_path)
+            else:
+                final_path = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
+                final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
+                shutil.copy2(downloaded_path, final_path)
+        else:
+            # Videos in gallery: process normally
+            compressed = process_media(info, downloaded_path, out_dir, args, config, username=uploader)
+            if compressed:
+                final_path = compressed
+            else:
+                final_path = make_output_path(url, downloaded_path, out_dir, config, username=uploader)
+                final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
+                shutil.copy2(downloaded_path, final_path)
+
+        final_info = probe(final_path)
+        results.append(final_info.to_dict())
+        if not args.json:
+            log(f"saved: {final_path} ({human_size(final_path.stat().st_size)})")
+
+    print(json_mod.dumps(results, indent=2))
+
+
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     from grab.detect import detect, DetectionError, PDF, ARTICLE, PODCAST, MEDIA
 
@@ -250,10 +300,18 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     quality = args.quality or config.get("default_quality", "1080")
     cobalt = args.cobalt or config.get("cobalt_api") or None
     cookies = config.get("cookies_from_browser", "")
-    info = download(url=url, cobalt_api=cobalt, quality=quality, audio_only=args.audio_only, cookies_from_browser=cookies)
-    downloaded_path = Path(info.path)
+    result = download(url=url, cobalt_api=cobalt, quality=quality, audio_only=args.audio_only, cookies_from_browser=cookies)
 
-    compressed = process_media(info, downloaded_path, out_dir, args, config)
+    # Gallery/carousel: multiple files
+    if isinstance(result, list):
+        _run_gallery(result, url, out_dir, args, config)
+        return
+
+    info = result
+    downloaded_path = Path(info.path)
+    uploader = info.uploader
+
+    compressed = process_media(info, downloaded_path, out_dir, args, config, username=uploader)
     if compressed:
         final_path = compressed
         if args.keep:
@@ -261,9 +319,16 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
             shutil.copy2(downloaded_path, keep_path)
             log(f"original kept: {keep_path}")
     else:
-        final_path = Path(args.output) if args.output else make_output_path(url, downloaded_path, out_dir, config)
+        final_path = Path(args.output) if args.output else make_output_path(url, downloaded_path, out_dir, config, username=uploader)
         if final_path != downloaded_path:
             shutil.copy2(downloaded_path, final_path)
+
+    # Copy .info.json sidecar next to final file (enables metadata for notes)
+    for sj in downloaded_path.parent.glob("*.info.json"):
+        dest = final_path.with_suffix(".info.json")
+        if not dest.exists():
+            shutil.copy2(sj, dest)
+        break
 
     if args.gif:
         gif_path = final_path.with_suffix(".gif")

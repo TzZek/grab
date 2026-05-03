@@ -4,6 +4,8 @@ from dataclasses import dataclass, asdict
 import json
 import sys
 
+from grab.util import add_folder_paths
+
 __version__ = "0.1.0"
 
 
@@ -18,9 +20,11 @@ class MediaInfo:
     audio_codec: str | None = None
     format: str | None = None
     media_type: str | None = None  # "video", "image", or "audio"
+    uploader: str | None = None
 
     def to_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        data = {k: v for k, v in asdict(self).items() if v is not None}
+        return add_folder_paths(data, "path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)

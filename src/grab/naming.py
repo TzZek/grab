@@ -38,6 +38,65 @@ def detect_source(url: str) -> str:
     return "web"
 
 
+# URL path segments that are route keywords, not usernames
+_PATH_KEYWORDS = {
+    "p", "reel", "reels", "tv", "stories", "live",  # instagram
+    "status", "i",  # twitter/x
+    "watch", "shorts", "channel", "c", "user", "playlist",  # youtube
+    "video", "t",  # tiktok
+    "comments", "r",  # reddit
+    "videos",  # facebook
+}
+
+
+def extract_username(url: str) -> str:
+    """Try to extract a username/uploader from a URL path.
+
+    Works for URLs like:
+      instagram.com/username/reel/ABC123
+      instagram.com/reel/ABC123  (no username available)
+      twitter.com/username/status/123
+      tiktok.com/@username/video/123
+    """
+    parts = [p for p in urlparse(url).path.strip("/").split("/") if p]
+    if not parts:
+        return ""
+
+    source = detect_source(url)
+
+    if source == "ig":
+        # instagram.com/username/reel/ID or instagram.com/username/p/ID
+        # But instagram.com/reel/ID has no username
+        if len(parts) >= 3 and parts[1] in ("reel", "reels", "p", "tv"):
+            return parts[0].lstrip("@")
+        return ""
+
+    if source == "x":
+        # twitter.com/username/status/ID
+        if len(parts) >= 1 and parts[0] not in _PATH_KEYWORDS:
+            return parts[0].lstrip("@")
+        return ""
+
+    if source == "tt":
+        # tiktok.com/@username/video/ID
+        if len(parts) >= 1 and parts[0].startswith("@"):
+            return parts[0].lstrip("@")
+        return ""
+
+    if source == "yt":
+        # youtube.com/@channel/... or youtube.com/c/channel/...
+        if len(parts) >= 1 and parts[0].startswith("@"):
+            return parts[0].lstrip("@")
+        if len(parts) >= 2 and parts[0] in ("c", "channel", "user"):
+            return parts[1]
+        return ""
+
+    # Generic: first path segment if it looks like a username
+    if len(parts) >= 2 and parts[0] not in _PATH_KEYWORDS:
+        return parts[0].lstrip("@")
+    return ""
+
+
 def slugify(text: str, max_length: int = 60) -> str:
     """Convert text to a clean filename-safe slug."""
     text = text.lower()
@@ -58,14 +117,18 @@ def slugify(text: str, max_length: int = 60) -> str:
 def generate_filename(
     url: str,
     title: str | None = None,
-    template: str = "{source}_{title}_{date}",
+    template: str = "{source}_{username}_{title}_{date}",
     ext: str = ".mp4",
+    username: str | None = None,
 ) -> str:
     """Generate a clean filename from URL and metadata.
 
-    Template variables: {source}, {title}, {date}, {timestamp}
+    Template variables: {source}, {username}, {title}, {date}, {timestamp}
     """
     source = detect_source(url)
+    # Prefer explicit username, fall back to URL extraction
+    raw_username = username or extract_username(url)
+    username_slug = slugify(raw_username) if raw_username else ""
     date_str = datetime.now().strftime("%Y%m%d")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -83,10 +146,13 @@ def generate_filename(
 
     name = template.format(
         source=source,
+        username=username_slug,
         title=title_slug,
         date=date_str,
         timestamp=timestamp,
     )
+    # Clean up double underscores from empty variables (e.g. no username)
+    name = re.sub(r"_+", "_", name).strip("_")
 
     return name + ext
 

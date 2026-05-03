@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log, vlog
-from grab.util import sanitize_filename
+from grab.util import add_folder_paths, sanitize_filename
 
 MAX_TEXT_CHARS = 150_000
 MIN_ARTICLE_CHARS = 200  # below this, article is likely truncated/paywalled
@@ -44,7 +44,7 @@ class ArticleInfo:
         d = {k: v for k, v in asdict(self).items() if v}
         d.pop("text", None)
         d["text_chars"] = len(self.text)
-        return d
+        return add_folder_paths(d, "path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)

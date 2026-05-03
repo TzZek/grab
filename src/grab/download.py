@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,14 +21,32 @@ from grab.probe import probe
 from grab.util import human_size
 
 
+def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
+    """Fetch metadata (uploader, title, etc.) via yt-dlp without downloading.
+
+    Returns a dict with keys like 'uploader', 'title', 'upload_date', or None on failure.
+    """
+    cmd = ["yt-dlp", "--dump-json", "--no-download", "--no-playlist"]
+    if cookies_from_browser:
+        cmd += ["--cookies-from-browser", cookies_from_browser]
+    cmd.append(url)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    return None
+
+
 def download_cobalt(
     url: str,
     api_url: str,
     output_dir: Path,
     quality: str = "1080",
     audio_only: bool = False,
-) -> Path | None:
-    """Try downloading via cobalt API. Returns file path or None on failure."""
+) -> Path | list[Path] | None:
+    """Try downloading via cobalt API. Returns file path, list of paths for galleries, or None on failure."""
     body = {
         "url": url,
         "downloadMode": "audio" if audio_only else "auto",
@@ -55,7 +74,7 @@ def download_cobalt(
     if status in ("redirect", "tunnel"):
         dl_url = data["url"]
     elif status == "picker":
-        dl_url = data["picker"][0]["url"]
+        return _download_cobalt_picker(data["picker"], output_dir)
     elif status == "error":
         code = data.get("error", {}).get("code", "unknown")
         log(f"cobalt error: {code}")
@@ -70,12 +89,44 @@ def download_cobalt(
         # Try to get extension from content-type or URL
         ct = stream.headers.get("content-type", "")
         ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or ".mp4"
+        # Use Content-Disposition filename if available (often has username/title)
+        cd_name = _name_from_content_disposition(stream.headers.get("content-disposition", ""))
+        if cd_name:
+            stem = Path(cd_name).stem
+            out_path = output_dir / stem
         out_path = out_path.with_suffix(ext)
         with open(out_path, "wb") as f:
             for chunk in stream.iter_bytes(chunk_size=65536):
                 f.write(chunk)
 
     return out_path
+
+
+def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
+    """Download all items from a cobalt picker response (gallery/carousel)."""
+    paths = []
+    log(f"downloading {len(picker)} items via cobalt...")
+    for i, item in enumerate(picker):
+        dl_url = item.get("url")
+        if not dl_url:
+            continue
+        item_type = item.get("type", "")
+        default_ext = ".jpg" if item_type == "photo" else ".mp4"
+        out_path = output_dir / f"cobalt_download_{i}"
+        with httpx.stream("GET", dl_url, follow_redirects=True, timeout=300) as stream:
+            ct = stream.headers.get("content-type", "")
+            ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or default_ext
+            cd_name = _name_from_content_disposition(stream.headers.get("content-disposition", ""))
+            if cd_name:
+                stem = Path(cd_name).stem
+                out_path = output_dir / f"{stem}_{i}"
+            out_path = out_path.with_suffix(ext)
+            with open(out_path, "wb") as f:
+                for chunk in stream.iter_bytes(chunk_size=65536):
+                    f.write(chunk)
+        paths.append(out_path)
+        log(f"  [{i+1}/{len(picker)}] {out_path.name}")
+    return paths
 
 
 def download_ytdlp(
@@ -108,8 +159,11 @@ def download_ytdlp(
     if result.returncode != 0:
         raise RuntimeError(f"yt-dlp failed:\n{result.stderr}")
 
-    # Find the downloaded file
-    files = sorted(output_dir.iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)
+    # Find the downloaded file (skip .info.json sidecar)
+    files = sorted(
+        (f for f in output_dir.iterdir() if not f.name.endswith(".info.json")),
+        key=lambda f: f.stat().st_mtime, reverse=True,
+    )
     if not files:
         raise RuntimeError("yt-dlp produced no output file")
     return files[0]
@@ -122,10 +176,11 @@ def download(
     quality: str = "1080",
     audio_only: bool = False,
     cookies_from_browser: str = "",
-) -> MediaInfo:
+) -> MediaInfo | list[MediaInfo]:
     """Download media and return its metadata.
 
     Tries cobalt first (if api url provided), falls back to yt-dlp.
+    Returns a list of MediaInfo for gallery/carousel posts.
     """
     if output_dir is None:
         output_dir = Path(tempfile.mkdtemp(prefix="grab_"))
@@ -146,16 +201,42 @@ def download(
             except Exception as e:
                 log(f"cobalt auto-start failed: {e}, trying yt-dlp...")
 
+    # Fetch metadata (uploader, title) in parallel-ish with download
+    meta = fetch_metadata(url, cookies_from_browser)
+    uploader = (meta or {}).get("uploader") or (meta or {}).get("channel") or ""
+    if uploader:
+        vlog(f"metadata: uploader={uploader}")
+
     if cobalt_api:
-        path = download_cobalt(url, cobalt_api, output_dir, quality, audio_only)
+        result = download_cobalt(url, cobalt_api, output_dir, quality, audio_only)
+        if isinstance(result, list):
+            # Gallery/carousel: return list of MediaInfo
+            infos = []
+            for p in result:
+                info = probe(p)
+                info.uploader = uploader or None
+                log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
+                infos.append(info)
+            return infos
+        path = result
         if path is None:
             vlog("cobalt failed, falling back to yt-dlp")
             log("cobalt failed, falling back to yt-dlp...")
 
     if path is None:
         path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
+        # yt-dlp .info.json has metadata too
+        if not uploader:
+            for sj in output_dir.glob("*.info.json"):
+                try:
+                    sj_data = json.loads(sj.read_text())
+                    uploader = sj_data.get("uploader") or sj_data.get("channel") or ""
+                except (json.JSONDecodeError, OSError):
+                    pass
+                break
 
     info = probe(path)
+    info.uploader = uploader or None
     log(f"downloaded: {path.name} ({human_size(info.size_bytes)})")
     return info
 
@@ -168,10 +249,28 @@ def _ext_from_content_type(ct: str) -> str | None:
         "audio/ogg": ".ogg",
         "audio/wav": ".wav",
         "audio/mp4": ".m4a",
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+        "image/heic": ".heic",
     }
     for key, ext in mapping.items():
         if key in ct:
             return ext
+    return None
+
+
+def _name_from_content_disposition(header: str) -> str | None:
+    """Extract filename from Content-Disposition header."""
+    if not header:
+        return None
+    # Try filename*= (RFC 5987) first, then filename=
+    for pattern in [r"filename\*=(?:UTF-8''|utf-8'')(.+?)(?:;|$)", r'filename="?([^";]+)"?']:
+        m = re.search(pattern, header, re.IGNORECASE)
+        if m:
+            from urllib.parse import unquote
+            return unquote(m.group(1).strip())
     return None
 
 
