@@ -7,7 +7,28 @@ build/
 ffmpeg2pass-*
 uv.lock
 
-# Sensitive files — never commit
+# Sensitive files: never commit
 cookies.json
 *.cookies
 config.toml
+
+# Downloaded media: never commit
+*.mp4
+*.webm
+*.mkv
+*.mov
+*.avi
+*.mp3
+*.m4a
+*.opus
+*.wav
+*.flac
+*.ogg
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.heic
+*.vtt
+*.srt

@@ -19,7 +19,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 
 from grab import log
-from grab.util import add_folder_paths, parse_srt
+from grab.util import add_folder_paths, parse_srt, ytdlp_cmd
 
 
 @dataclass
@@ -110,7 +110,7 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
     import tempfile
     with tempfile.TemporaryDirectory(prefix="grab_subs_") as tmp:
         tmp_dir = Path(tmp)
-        cmd = ["yt-dlp", "--write-subs", "--sub-lang", lang,
+        cmd = [*ytdlp_cmd(), "--write-subs", "--sub-lang", lang,
                "--sub-format", "srt", "--skip-download", "-o", str(tmp_dir / "subs"), url]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)

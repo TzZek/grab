@@ -11,6 +11,8 @@ Outputs JSON to stdout with final file metadata.
 All progress/status goes to stderr.
 """
 
+# PYTHON_ARGCOMPLETE_OK
+
 from __future__ import annotations
 
 import argparse
@@ -19,7 +21,7 @@ import sys
 from pathlib import Path
 
 import grab
-from grab import log
+from grab import dim, log
 from grab.config import load as load_config
 from grab.download import download
 from grab.probe import probe
@@ -27,23 +29,93 @@ from grab.compress import compress
 from grab.image import is_image, resize_image
 from grab.gif import to_gif
 from grab.naming import generate_filename, deduplicate
-from grab.presets import resolve_preset, PRESETS
+from grab.presets import resolve_preset, MB, PRESETS
 from grab.util import human_size
 
 
-def get_output_dir(cli_dir: str | None, config: dict) -> Path:
+def get_output_dir(cli_dir: str | None, config: dict, subfolder: str | None = None) -> Path:
+    """Resolve the output directory for this run.
+
+    With organize_by_type on (default), each content kind goes into its own
+    subfolder of output_dir so a busy content dir stays tidy. An explicit
+    -d/--dir always wins and skips the subfolder.
+    """
     if cli_dir:
         d = Path(cli_dir)
     else:
         d = Path(config["output_dir"])
+        if subfolder and str(config.get("organize_by_type", "true")).lower() != "false":
+            d = d / subfolder
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
+def _story_session_name(url: str) -> str:
+    """Per-session subfolder name for an Instagram stories/highlights URL.
+
+    Stories and highlights resolve to multiple files; grouping each download
+    keeps them addressable as a unit instead of mixed in with everything else.
+    """
+    from datetime import datetime
+    from urllib.parse import urlparse
+    parts = [p for p in urlparse(url).path.strip("/").split("/") if p]
+    if len(parts) >= 3 and parts[0] == "stories" and parts[1] == "highlights":
+        stem = f"ig_highlight_{parts[2]}"
+    elif len(parts) >= 2 and parts[0] == "stories":
+        stem = f"ig_{parts[1]}"
+    else:
+        stem = "ig_stories"
+    return f"{stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+
+_EXAMPLES = """\
+Examples:
+  grab <url>                            download, auto-detect content type
+  grab <url> --vault                    full pipeline + Obsidian note
+  grab <url> --vault --archive --pdf    also preserve to archive.today + PDF
+  grab <url> --convert jpg              download an image and convert format
+  grab <url> -p discord                 compress for Discord (10 MB target)
+  grab <url> -p 25MB                    compress to any size cap (8, 25MB, 500KB, ...)
+  grab presets                          list all size targets
+  grab <url> -a                         audio only
+  grab <url> --gif --gif-fps 10         download then convert to GIF
+  grab --batch urls.txt -p discord      batch download from a file
+
+Subcommands (each runs standalone, see --help for each):
+  grab article <url>      grab podcast <url>      grab pdf <url>
+  grab image <file/url>   grab archive submit <url>
+  grab transcribe <file>  grab summarize <file>
+  grab gif <file>         grab cobalt status      grab presets
+
+Profiles (~/.config/grab/config.toml [profiles.NAME] sections):
+  grab <url> --profile research         apply your saved profile
+
+Common config:
+  grab config show                      list all settings
+  grab config set obsidian_vault ~/vault
+  grab config set archive_articles true
+  grab config set pdf_articles true
+
+Environment:
+  NO_COLOR=1      disable colored output    FORCE_COLOR=1   force colored output
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="grab", description="Download and compress media for target platforms")
+    p = argparse.ArgumentParser(
+        prog="grab",
+        description="Download and compress media for target platforms",
+        epilog=_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("url", nargs="?", help="URL to download")
-    p.add_argument("-p", "--preset", help=f"Target preset: {', '.join(PRESETS.keys())}, or a number in MB")
+    preset_arg = p.add_argument(
+        "-p", "--preset", metavar="PRESET|SIZE",
+        help="Size target: "
+             + ", ".join(f"{name} ({preset.max_bytes // MB}MB)" for name, preset in PRESETS.items())
+             + ", or a size like 8, 25MB, 500KB")
+    # Tab completion for preset names when argcomplete is active (inert otherwise)
+    preset_arg.completer = lambda **_: list(PRESETS)
     p.add_argument("-q", "--quality", help="Video quality: max, 2160, 1440, 1080, 720, 480, 360")
     p.add_argument("-a", "--audio-only", action="store_true", help="Download audio only")
     p.add_argument("-o", "--output", help="Output file path")
@@ -64,8 +136,91 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--summarize-model", help="Summarization model name")
     p.add_argument("--language", default="", help="Language code for transcription (e.g. en, ja)")
     p.add_argument("--vault", action="store_true", help="Save summary as Obsidian note (implies --summarize)")
+    p.add_argument("--archive", action=argparse.BooleanOptionalAction, default=None,
+                   help="Submit articles to archive.today (overrides archive_articles config)")
+    p.add_argument("--pdf", action=argparse.BooleanOptionalAction, default=None,
+                   help="Save PDF snapshot of articles via headless Chromium (overrides pdf_articles config)")
+    p.add_argument("--convert", choices=("jpg", "jpeg", "png", "webp"),
+                   help="Convert downloaded images to this format")
+    p.add_argument("--no-color", action="store_true",
+                   help="Disable colored output (also honors NO_COLOR env var)")
+    p.add_argument("--profile", help="Apply a saved profile from ~/.config/grab/config.toml [profiles.NAME]")
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose output (debug logging to stderr)")
     return p
+
+
+# Map profile keys (TOML field names) to argparse dest names. Allows users to
+# write `archive = true` in their profile and have it set args.archive.
+_PROFILE_DEST_MAP = {
+    "vault": "vault",
+    "archive": "archive",
+    "pdf": "pdf",
+    "summarize": "summarize",
+    "transcribe": "transcribe",
+    "preset": "preset",
+    "quality": "quality",
+    "convert": "convert",
+    "audio_only": "audio_only",
+    "audio-only": "audio_only",
+    "no_compress": "no_compress",
+    "no-compress": "no_compress",
+    "gif": "gif",
+    "gif_fps": "gif_fps",
+    "gif-fps": "gif_fps",
+    "gif_width": "gif_width",
+    "gif-width": "gif_width",
+    "json": "json",
+    "keep": "keep",
+    "language": "language",
+    "transcribe_backend": "transcribe_backend",
+    "transcribe_model": "transcribe_model",
+    "summarize_backend": "summarize_backend",
+    "summarize_model": "summarize_model",
+}
+
+
+def _user_set_dests(parser: argparse.ArgumentParser, argv: list[str]) -> set[str]:
+    """Return the set of argparse dest names whose flags appear in argv.
+
+    Used to distinguish between "default value" and "user explicitly passed
+    this flag" so profiles never override explicit CLI input. Handles
+    --flag, --flag=value, --no-flag, and short forms.
+    """
+    flag_to_dest: dict[str, str] = {}
+    for action in parser._actions:
+        for opt in action.option_strings:
+            flag_to_dest[opt] = action.dest
+    seen: set[str] = set()
+    for token in argv:
+        opt = token.split("=", 1)[0]
+        dest = flag_to_dest.get(opt)
+        if dest:
+            seen.add(dest)
+    return seen
+
+
+def _apply_profile(args: argparse.Namespace, profile: dict, user_set: set[str]) -> None:
+    """Apply profile values to args. Never overrides flags the user set on CLI.
+
+    Profile values are additive: they fill in gaps for flags the user did
+    not explicitly pass. Detection of "user-set" relies on sys.argv parsing
+    via _user_set_dests rather than guessing from the value.
+    """
+    for key, value in profile.items():
+        dest = _PROFILE_DEST_MAP.get(key, key.replace("-", "_"))
+        if not hasattr(args, dest):
+            log(f"warning: profile key '{key}' is not a known flag, skipping")
+            continue
+        if dest in user_set:
+            continue  # user explicitly passed the flag, profile must not override
+        setattr(args, dest, value)
+
+
+def _is_truthy(value) -> bool:
+    """Coerce a config string ('true'/'1'/'yes'/'on') or bool into bool."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
 def make_output_path(url: str, downloaded_path: Path, out_dir: Path, config: dict,
@@ -85,6 +240,14 @@ def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Nam
     if info.size_bytes <= preset.max_bytes:
         log("already within size limit, no compression needed")
         return None
+    # Animated GIFs compress via ffmpeg palette generation and stay GIFs;
+    # the image path would silently convert them to webp. Other animated
+    # formats (webp/apng) fall through to ImageMagick, which keeps their
+    # animation; ffmpeg cannot decode animated webp on every build.
+    if info.media_type == "gif" and downloaded_path.suffix.lower() == ".gif":
+        out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=".gif", username=username)
+        return Path(to_gif(input_path=downloaded_path, output_path=out,
+                           max_bytes=preset.max_bytes, width=preset.max_width).path)
     if is_image(downloaded_path):
         out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=username)
         return Path(resize_image(input_path=downloaded_path, output_path=out, max_bytes=preset.max_bytes,
@@ -168,7 +331,7 @@ def run_pdf(url: str, args: argparse.Namespace, config: dict) -> None:
     """Pipeline for PDF URLs: download → extract text → summarize → obsidian."""
     from grab.pdf import process_pdf
 
-    out_dir = get_output_dir(args.dir, config)
+    out_dir = get_output_dir(args.dir, config, "documents")
     pdf_info = process_pdf(url, out_dir)
     final_path = Path(pdf_info.path)
 
@@ -187,13 +350,63 @@ def run_pdf(url: str, args: argparse.Namespace, config: dict) -> None:
         log(f"saved: {final_path} ({human_size(final_path.stat().st_size)})")
 
 
+def run_image(url: str, args: argparse.Namespace, config: dict) -> None:
+    """Pipeline for direct image URLs: download → optional convert/resize."""
+    from grab.image import process_image_url
+
+    out_dir = get_output_dir(args.dir, config, "images")
+
+    # If a preset is set we honor its size cap as max_bytes; if a quality
+    # preset is missing we still pass through the convert flag if provided.
+    preset_name = args.preset or config.get("default_preset") or None
+    max_bytes = None
+    max_w = max_h = None
+    if preset_name and not args.no_compress:
+        from grab.presets import resolve_preset
+        preset = resolve_preset(preset_name)
+        max_bytes = preset.max_bytes
+        max_w = preset.max_width
+        max_h = preset.max_height
+
+    info = process_image_url(
+        url=url,
+        output_dir=out_dir,
+        convert_to=args.convert,
+        max_width=max_w,
+        max_height=max_h,
+        max_bytes=max_bytes,
+    )
+
+    print(info.to_json())
+    if not args.json:
+        log(f"saved: {info.path} ({human_size(info.size_bytes)})")
+
+
 def run_article(url: str, args: argparse.Namespace, config: dict) -> None:
-    """Pipeline for articles: fetch → extract → summarize → obsidian."""
+    """Pipeline for articles: fetch → extract → archive/pdf → summarize → obsidian."""
     from grab.article import process_article
 
-    out_dir = get_output_dir(args.dir, config)
+    out_dir = get_output_dir(args.dir, config, "articles")
     cookies = config.get("cookies_from_browser", "")
     article_info = process_article(url, out_dir, cookies_from_browser=cookies)
+
+    # Optional preservation: archive.today submission and PDF snapshot.
+    # CLI flags override config; config defaults to off.
+    do_archive = args.archive if args.archive is not None else _is_truthy(config.get("archive_articles", "false"))
+    do_pdf = args.pdf if args.pdf is not None else _is_truthy(config.get("pdf_articles", "false"))
+
+    if do_archive:
+        from grab.archive import submit_to_archive
+        archive_url = submit_to_archive(url)
+        if archive_url:
+            article_info.archive_url = archive_url
+
+    if do_pdf and article_info.path:
+        from grab.archive import save_pdf
+        pdf_target = Path(article_info.path).with_suffix(".pdf")
+        saved = save_pdf(url, pdf_target)
+        if saved:
+            article_info.pdf_path = str(saved)
 
     if args.summarize or args.vault:
         meta = {
@@ -201,6 +414,10 @@ def run_article(url: str, args: argparse.Namespace, config: dict) -> None:
             "date": article_info.date, "sitename": article_info.sitename,
             "source": url,
         }
+        if article_info.archive_url:
+            meta["archive_url"] = article_info.archive_url
+        if article_info.pdf_path:
+            meta["pdf_path"] = article_info.pdf_path
         output_path = Path(article_info.path).with_suffix(".summary.md") if article_info.path else None
         _summarize_to_vault(
             text=article_info.text, url=url, args=args, config=config,
@@ -218,7 +435,7 @@ def run_podcast(url: str, args: argparse.Namespace, config: dict) -> None:
     """Pipeline for podcasts: resolve → download audio → transcribe → summarize."""
     from grab.podcast import process_podcast
 
-    out_dir = get_output_dir(args.dir, config)
+    out_dir = get_output_dir(args.dir, config, "podcasts")
     pod_info = process_podcast(url, out_dir)
 
     if pod_info.path and (args.transcribe or args.summarize or args.vault):
@@ -240,8 +457,8 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
         downloaded_path = Path(info.path)
         suffix_num = f"_{i+1}" if len(items) > 1 else ""
 
-        if is_image(downloaded_path):
-            # Images: resize if preset requires it, keep as image
+        if is_image(downloaded_path) and info.media_type != "gif":
+            # Static images: resize if preset requires it, keep as image
             preset_name = args.preset or config.get("default_preset") or None
             if preset_name and not args.no_compress:
                 preset = resolve_preset(preset_name)
@@ -261,7 +478,7 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
                 final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
                 shutil.copy2(downloaded_path, final_path)
         else:
-            # Videos in gallery: process normally
+            # Videos and animated gifs in gallery: process normally
             compressed = process_media(info, downloaded_path, out_dir, args, config, username=uploader)
             if compressed:
                 final_path = compressed
@@ -279,7 +496,7 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
 
 
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
-    from grab.detect import detect, DetectionError, PDF, ARTICLE, PODCAST, MEDIA
+    from grab.detect import detect, DetectionError, PDF, IMAGE, ARTICLE, PODCAST, MEDIA
 
     try:
         content_type = detect(url)
@@ -290,13 +507,21 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
 
     if content_type == PDF:
         return run_pdf(url, args, config)
+    if content_type == IMAGE:
+        return run_image(url, args, config)
     if content_type == ARTICLE:
         return run_article(url, args, config)
     if content_type == PODCAST:
         return run_podcast(url, args, config)
 
-    # MEDIA — original download + compress pipeline
-    out_dir = get_output_dir(args.dir, config)
+    # MEDIA — original download + compress pipeline. Stories/highlights bundle
+    # into a per-session subfolder since each URL resolves to many files.
+    from grab.download import is_instagram_story
+    if is_instagram_story(url):
+        subfolder = f"stories/{_story_session_name(url)}"
+    else:
+        subfolder = "videos"
+    out_dir = get_output_dir(args.dir, config, subfolder)
     quality = args.quality or config.get("default_quality", "1080")
     cobalt = args.cobalt or config.get("cobalt_api") or None
     cookies = config.get("cookies_from_browser", "")
@@ -341,12 +566,19 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
             log(f"saved gif: {gif_path} ({human_size(gif_path.stat().st_size)})")
         return
 
-    _run_transcribe_summarize(final_path, url, args, config)
-
     final_info = probe(final_path)
+    # Images and gifs have no audio track, so nothing to transcribe or summarize.
+    if final_info.media_type in ("video", "audio"):
+        _run_transcribe_summarize(final_path, url, args, config)
+
     print(final_info.to_json())
     if not args.json:
         log(f"saved: {final_path} ({human_size(final_path.stat().st_size)})")
+        # Discoverability nudge: big file, no size target anywhere in play.
+        if (final_info.size_bytes > 10 * MB
+                and not (args.preset or config.get("default_preset"))):
+            log(dim("  tip: add -p to fit a size limit, e.g. -p discord (10 MB) "
+                    "or -p 25MB. 'grab presets' lists targets"))
 
 
 def run_batch(batch_file: str, args: argparse.Namespace, config: dict) -> None:
@@ -366,12 +598,15 @@ _SUBCOMMANDS = {
     "config": ("grab.config", "main", "grab-config"),
     "gif": ("grab.gif", "main", "grab-gif"),
     "pdf": ("grab.pdf", "main", "grab-pdf"),
+    "image": ("grab.image", "main", "grab-image"),
     "article": ("grab.article", "main", "grab-article"),
     "podcast": ("grab.podcast", "main", "grab-podcast"),
     "detect": ("grab.detect", "main", "grab-detect"),
     "transcribe": ("grab.transcribe", "main", "grab-transcribe"),
     "summarize": ("grab.summarize", "main", "grab-summarize"),
     "cobalt": ("grab.cobalt", "main", "grab-cobalt"),
+    "archive": ("grab.archive", "main", "grab-archive"),
+    "presets": ("grab.presets", "main", "grab-presets"),
 }
 
 
@@ -384,9 +619,42 @@ def main() -> None:
         return
 
     parser = build_parser()
+    # Optional shell completion. Silently no-op when argcomplete is not installed.
+    try:
+        import argcomplete
+        argcomplete.autocomplete(parser)
+    except ImportError:
+        pass
     args = parser.parse_args()
     grab.set_verbose(args.verbose)
+    if getattr(args, "no_color", False):
+        grab.disable_color()
+
+    # Apply profile (if any) before loading the rest of config so profile
+    # values cascade into the run_* dispatchers. Profile values fill in for
+    # flags the user did NOT explicitly pass on the command line.
+    if getattr(args, "profile", None):
+        from grab.config import load_profiles
+        profiles = load_profiles()
+        if args.profile not in profiles:
+            available = ", ".join(profiles.keys()) or "(none defined)"
+            log(f"error: profile '{args.profile}' not found. available: {available}")
+            sys.exit(1)
+        user_set = _user_set_dests(parser, sys.argv[1:])
+        log(f"profile: {args.profile}")
+        _apply_profile(args, profiles[args.profile], user_set)
+
     config = load_config()
+
+    # Validate the size target up front: a typo in -p (or in a profile or
+    # config default_preset) must fail here, not after minutes of downloading.
+    preset_name = args.preset or config.get("default_preset") or None
+    if preset_name and not args.no_compress:
+        try:
+            resolve_preset(preset_name)
+        except ValueError as e:
+            log(f"error: {e}")
+            sys.exit(2)
 
     if args.batch:
         run_batch(args.batch, args, config)

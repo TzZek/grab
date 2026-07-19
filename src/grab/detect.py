@@ -1,6 +1,6 @@
 """Smart URL type detection for routing.
 
-Classifies URLs into: pdf, article, podcast, media.
+Classifies URLs into: pdf, image, article, podcast, media.
 Uses fast pattern matching first, then HEAD request for ambiguous URLs.
 
 Run directly: grab detect <url>
@@ -21,17 +21,31 @@ class DetectionError(Exception):
 
 # Content types for routing
 PDF = "pdf"
+IMAGE = "image"
 ARTICLE = "article"
 PODCAST = "podcast"
 MEDIA = "media"
 
+# Direct image URLs (single file, not a media platform post). .gif is included
+# so direct gif links route through the image pipeline, which detects animation
+# and keeps animated files as gifs (media_type "gif"). GIFs inside social posts
+# still come through cobalt/yt-dlp as MEDIA.
+STATIC_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif",
+    ".heic", ".avif", ".bmp", ".tiff", ".svg",
+}
+
 MEDIA_DOMAINS = {
     "youtube.com", "youtu.be",
     "instagram.com", "twitter.com", "x.com",
-    "tiktok.com", "facebook.com", "vimeo.com",
-    "twitch.tv", "dailymotion.com", "reddit.com",
+    "tiktok.com", "facebook.com", "fb.watch", "vimeo.com",
+    "twitch.tv", "kick.com", "dailymotion.com",
+    "reddit.com", "redd.it",
     "pinterest.com", "snapchat.com",
+    "tumblr.com", "bsky.app",
     "bilibili.com", "streamable.com", "rumble.com",
+    "loom.com", "vk.com", "ok.ru", "rutube.ru",
+    "newgrounds.com", "xiaohongshu.com",
     "soundcloud.com", "bandcamp.com",
 }
 
@@ -98,6 +112,10 @@ def detect_from_url(url: str) -> str | None:
         if ext in MEDIA_EXTENSIONS:
             result = MEDIA
 
+        # Direct static image files
+        elif ext in STATIC_IMAGE_EXTENSIONS:
+            result = IMAGE
+
         # RSS/Atom feed patterns
         elif _FEED_PATTERN.search(path):
             result = PODCAST
@@ -124,6 +142,8 @@ def detect_from_head(url: str) -> str | None:
 
     if "application/pdf" in ct:
         return PDF
+    if ct.startswith("image/"):
+        return IMAGE
     if ct.startswith("audio/"):
         return MEDIA
     if ct.startswith("video/"):

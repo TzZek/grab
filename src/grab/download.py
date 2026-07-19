@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,70 @@ import httpx
 
 from grab import MediaInfo, log, vlog
 from grab.probe import probe
-from grab.util import human_size
+from grab.util import human_size, ytdlp_cmd
+
+
+# Instagram stories and highlights. yt-dlp handles these but needs a logged-in
+# session; cobalt has no reliable support, so we bypass it for these URLs.
+# Examples:
+#   /stories/{username}/                 - all active stories from a user
+#   /stories/{username}/{story_id}/      - a single story
+#   /stories/highlights/{highlight_id}/  - all items in a saved highlight
+_INSTAGRAM_STORY_RE = re.compile(
+    r"^https?://(?:www\.)?instagram\.com/stories/[^/?#]+",
+    re.IGNORECASE,
+)
+
+
+def is_instagram_story(url: str) -> bool:
+    """Match Instagram story or highlight URLs."""
+    return bool(_INSTAGRAM_STORY_RE.match(url))
+
+
+# Kick sits behind Cloudflare bot protection that rejects yt-dlp's default
+# TLS fingerprint with HTTP 403. yt-dlp's --impersonate (backed by curl_cffi,
+# installed via the yt-dlp[curl-cffi] extra) presents a real browser
+# fingerprint, which is enough to get through.
+_IMPERSONATE_DOMAINS = {"kick.com"}
+
+
+def _ytdlp_impersonate_args(url: str) -> list[str]:
+    """Return --impersonate args for domains behind TLS-fingerprint checks."""
+    from urllib.parse import urlparse
+    host = urlparse(url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not any(host == d or host.endswith("." + d) for d in _IMPERSONATE_DOMAINS):
+        return []
+    import importlib.util
+    if importlib.util.find_spec("curl_cffi") is None:
+        log("warning: this site blocks yt-dlp without browser impersonation. "
+            "Install with: uv pip install 'yt-dlp[curl-cffi]'")
+        return []
+    return ["--impersonate", "chrome"]
+
+
+# Bare channel URLs on these hosts are live streams: yt-dlp either fails
+# ("channel is not currently live") or starts recording with no end. VODs
+# live under other paths (twitch.tv/videos/<id>, kick.com/<ch>/videos/<uuid>),
+# so a single-segment path means live. Clips on subdomains (clips.twitch.tv)
+# or behind ?clip= query params don't match.
+_LIVE_CHANNEL_HOSTS = {"twitch.tv", "kick.com"}
+
+
+def is_live_channel_url(url: str) -> bool:
+    """Match twitch.tv/<channel> and kick.com/<channel> live-stream URLs."""
+    from urllib.parse import urlparse, parse_qs
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in _LIVE_CHANNEL_HOSTS:
+        return False
+    if "clip" in parse_qs(parsed.query):
+        return False
+    parts = [p for p in parsed.path.split("/") if p]
+    return len(parts) == 1
 
 
 def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
@@ -26,9 +90,10 @@ def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
 
     Returns a dict with keys like 'uploader', 'title', 'upload_date', or None on failure.
     """
-    cmd = ["yt-dlp", "--dump-json", "--no-download", "--no-playlist"]
-    if cookies_from_browser:
-        cmd += ["--cookies-from-browser", cookies_from_browser]
+    cmd = [*ytdlp_cmd(), "--dump-json", "--no-download", "--no-playlist"]
+    cmd += _ytdlp_impersonate_args(url)
+    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
+    cmd += cookie_args
     cmd.append(url)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -36,6 +101,12 @@ def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
             return json.loads(result.stdout)
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
         pass
+    finally:
+        if cookies_file:
+            try:
+                os.unlink(cookies_file)
+            except OSError:
+                pass
     return None
 
 
@@ -110,8 +181,9 @@ def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
         dl_url = item.get("url")
         if not dl_url:
             continue
+        # cobalt picker item types: "photo", "video", "gif"
         item_type = item.get("type", "")
-        default_ext = ".jpg" if item_type == "photo" else ".mp4"
+        default_ext = {"photo": ".jpg", "gif": ".gif"}.get(item_type, ".mp4")
         out_path = output_dir / f"cobalt_download_{i}"
         with httpx.stream("GET", dl_url, follow_redirects=True, timeout=300) as stream:
             ct = stream.headers.get("content-type", "")
@@ -129,6 +201,251 @@ def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
     return paths
 
 
+def _service_for_url(url: str) -> str | None:
+    """Map a URL to a cookies.json service key (reddit/instagram/twitter/youtube)."""
+    from urllib.parse import urlparse
+    host = urlparse(url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if "reddit.com" in host or host.endswith("redd.it"):
+        return "reddit"
+    if "instagram.com" in host:
+        return "instagram"
+    if "x.com" in host or "twitter.com" in host:
+        return "twitter"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    if "twitch.tv" in host:
+        return "twitch"
+    if "kick.com" in host:
+        return "kick"
+    return None
+
+
+# Cookie domains that don't follow the .{service}.com convention
+# build_netscape_cookies defaults to.
+_SERVICE_COOKIE_DOMAINS = {"twitch": ".twitch.tv"}
+
+
+def _ytdlp_cookie_args(url: str, cookies_from_browser: str) -> tuple[list[str], str | None]:
+    """Resolve yt-dlp cookie arguments for a URL.
+
+    yt-dlp's --cookies-from-browser relies on the system keyring to decrypt
+    Chromium cookies and frequently can't ("cannot decrypt v11 cookies: no key
+    found"), leaving the request unauthenticated. cobalt's cookies.json already
+    holds decrypted cookies, so when it has an entry for this URL's platform we
+    re-emit them in Netscape format and hand yt-dlp a --cookies file instead.
+    Falls back to --cookies-from-browser when there is no matching entry.
+
+    Returns (extra_args, temp_cookie_file); the caller must unlink the temp file.
+    """
+    from grab.cobalt import build_netscape_cookies
+    service = _service_for_url(url)
+    if service:
+        nc = build_netscape_cookies(service, _SERVICE_COOKIE_DOMAINS.get(service))
+        if nc:
+            fd, path = tempfile.mkstemp(prefix="grab-cookies-", suffix=".txt")
+            os.write(fd, nc.encode())
+            os.close(fd)
+            os.chmod(path, 0o600)
+            vlog(f"using ~/.config/grab/cookies.json ({service}) for yt-dlp")
+            return ["--cookies", path], path
+    if cookies_from_browser:
+        return ["--cookies-from-browser", cookies_from_browser], None
+    return [], None
+
+
+def download_ytdlp_playlist(
+    url: str,
+    output_dir: Path,
+    cookies_from_browser: str = "",
+) -> list[Path]:
+    """Download every item from a yt-dlp playlist URL (e.g. Instagram stories/highlights).
+
+    Order is preserved by prefixing filenames with the playlist index. Instagram
+    requires a logged-in session for these endpoints, so a cookie source is
+    effectively mandatory.
+    """
+    # %(id)s is the unique Instagram media id; appending it last guarantees
+    # distinct names even when items share a short or empty title.
+    out_template = str(output_dir / "%(playlist_index)03d_%(title).40s_%(id)s.%(ext)s")
+    cmd = [
+        *ytdlp_cmd(), "--yes-playlist", "--write-info-json",
+        "--no-abort-on-error",  # one bad item shouldn't drop the rest of the playlist
+        "--merge-output-format", "mp4",
+        "-o", out_template,
+    ]
+
+    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
+    cmd += cookie_args
+
+    cmd.append(url)
+    log("downloading via yt-dlp (playlist)...")
+    yt_stderr = ""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        yt_stderr = result.stderr.strip()
+        # yt-dlp drops photo-only story items (no video format to match);
+        # gallery-dl is purpose-built for Instagram and picks them up.
+        _supplement_with_gallery_dl(url, output_dir, cookies_file, cookies_from_browser)
+    finally:
+        if cookies_file:
+            try:
+                os.unlink(cookies_file)
+            except OSError:
+                pass
+
+    files = sorted(
+        (f for f in output_dir.iterdir()
+         if f.is_file() and not f.name.endswith(".info.json")),
+        key=lambda f: f.name,
+    )
+
+    if not files:
+        tail = yt_stderr.splitlines()[-1] if yt_stderr else "unknown error"
+        if any(s in tail.lower() for s in ("login required", "rate-limit", "login or 2fa",
+                                           "need to log in", "empty media response")):
+            raise RuntimeError(
+                f"yt-dlp could not authenticate: {tail}\n"
+                "Instagram stories and highlights require a logged-in session. Either:\n"
+                "  1. add an 'instagram' entry to ~/.config/grab/cookies.json, or\n"
+                "  2. run: grab config set cookies_from_browser <chrome|brave|firefox|zen|...>"
+            )
+        raise RuntimeError(f"yt-dlp failed:\n{yt_stderr}")
+    return files
+
+
+def _gallery_dl_invocation() -> list[str] | None:
+    """Resolve how to call gallery-dl. Prefers `python -m gallery_dl` so we
+    pick up the package installed in this Python env even when its bin/
+    directory isn't on PATH (the common case when grab is invoked via a
+    symlink from ~/.local/bin)."""
+    import importlib.util
+    if importlib.util.find_spec("gallery_dl") is not None:
+        return [sys.executable, "-m", "gallery_dl"]
+    binary = shutil.which("gallery-dl")
+    return [binary] if binary else None
+
+
+def _supplement_with_gallery_dl(url: str, output_dir: Path, cookies_file: str | None,
+                                 cookies_from_browser: str = "") -> None:
+    """Use gallery-dl to fetch story photos that yt-dlp drops.
+
+    Filtered to image extensions so any videos yt-dlp already grabbed aren't
+    duplicated. No-op (with a loud hint) if gallery-dl isn't installed.
+    """
+    invocation = _gallery_dl_invocation()
+    if not invocation:
+        log("warning: gallery-dl not installed — story PHOTOS will be skipped.")
+        log("  install with: uv pip install gallery-dl    (or: uv pip install -e '.[stories]')")
+        return
+
+    cmd = list(invocation) + [
+        "-D", str(output_dir),  # flat layout, override extractor subdirs
+        "--no-mtime",
+        "--filter", "extension in ('jpg','jpeg','png','webp','heic','heif')",
+    ]
+    if cookies_file:
+        cmd += ["--cookies", str(cookies_file)]
+    elif cookies_from_browser:
+        cmd += ["--cookies-from-browser", cookies_from_browser]
+    cmd.append(url)
+
+    log("scanning for photos via gallery-dl...")
+    vlog(f"gallery-dl cmd: {' '.join(cmd)}")
+    before = {p.name for p in output_dir.iterdir() if p.is_file()}
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    after = {p.name for p in output_dir.iterdir() if p.is_file()}
+    new_files = after - before
+
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        tail = lines[-1] if lines else "unknown"
+        log(f"warning: gallery-dl pass failed (non-fatal): {tail}")
+        if result.stderr.strip():
+            vlog(f"gallery-dl stderr:\n{result.stderr.strip()}")
+        return
+
+    if new_files:
+        log(f"gallery-dl added {len(new_files)} photo(s)")
+    else:
+        log("gallery-dl found no additional photos")
+        if result.stderr.strip():
+            vlog(f"gallery-dl stderr:\n{result.stderr.strip()}")
+
+
+# yt-dlp aborts with one of these when a post holds only photos (no video
+# stream to select). Instagram photo posts, image tweets, etc. land here; the
+# media is real, it just isn't a video, so gallery-dl can pick it up instead.
+_NO_VIDEO_MARKERS = (
+    "no video formats found",
+    "no video could be found",
+    "there is no video",
+    "no video in this",
+    "requested format is not available",
+)
+
+
+def _is_no_video_error(err: str) -> bool:
+    """True when yt-dlp failed only because the post has no video (it's photos)."""
+    low = err.lower()
+    return any(m in low for m in _NO_VIDEO_MARKERS)
+
+
+def download_gallery_dl(
+    url: str,
+    output_dir: Path,
+    cookies_from_browser: str = "",
+) -> list[Path]:
+    """Download a post's photos (and any videos) via gallery-dl.
+
+    yt-dlp only understands video posts; an image post has no format for it to
+    select and it aborts. gallery-dl is purpose-built for these and returns
+    every item in the post, so it's the fallback for single photos and photo
+    carousels on Instagram, Twitter, Reddit, and friends.
+
+    Returns the list of downloaded file paths (newest run only).
+    """
+    invocation = _gallery_dl_invocation()
+    if not invocation:
+        raise RuntimeError(
+            "yt-dlp found no video in this post, and gallery-dl (which fetches "
+            "photos) is not installed.\n"
+            "  install with: uv pip install gallery-dl    (or: uv pip install -e '.[stories]')"
+        )
+
+    cmd = list(invocation) + ["-D", str(output_dir), "--no-mtime"]
+    # gallery-dl accepts the same --cookies / --cookies-from-browser flags as yt-dlp.
+    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
+    cmd += cookie_args
+    cmd.append(url)
+
+    log("downloading via gallery-dl...")
+    vlog(f"gallery-dl cmd: {' '.join(cmd)}")
+    before = {p.name for p in output_dir.iterdir() if p.is_file()}
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        if cookies_file:
+            try:
+                os.unlink(cookies_file)
+            except OSError:
+                pass
+
+    new_files = sorted(
+        (p for p in output_dir.iterdir()
+         if p.is_file() and p.name not in before
+         and not p.name.endswith((".info.json", ".json"))),
+        key=lambda p: p.name,
+    )
+
+    if not new_files:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        tail = lines[-1] if lines else "unknown error"
+        raise RuntimeError(f"gallery-dl could not fetch this post: {tail}")
+    return new_files
+
+
 def download_ytdlp(
     url: str,
     output_dir: Path,
@@ -139,13 +456,17 @@ def download_ytdlp(
     """Download via yt-dlp. Returns file path."""
     out_template = str(output_dir / "%(title).60s.%(ext)s")
 
-    cmd = ["yt-dlp", "--no-playlist", "--write-info-json", "-o", out_template]
+    cmd = [*ytdlp_cmd(), "--no-playlist", "--write-info-json", "-o", out_template]
+    cmd += _ytdlp_impersonate_args(url)
 
-    if cookies_from_browser:
-        cmd += ["--cookies-from-browser", cookies_from_browser]
+    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
+    cmd += cookie_args
 
     if audio_only:
-        cmd += ["-x", "--audio-format", "mp3"]
+        # bestaudio avoids pulling the full video just to strip it: Twitch
+        # VODs expose an Audio_Only stream, and a multi-hour broadcast is
+        # tens of GB as video vs hundreds of MB as audio.
+        cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]
     else:
         cmd += [
             "-f", f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best",
@@ -155,9 +476,26 @@ def download_ytdlp(
     cmd.append(url)
     log("downloading via yt-dlp...")
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        if cookies_file:
+            try:
+                os.unlink(cookies_file)
+            except OSError:
+                pass
+
     if result.returncode != 0:
-        raise RuntimeError(f"yt-dlp failed:\n{result.stderr}")
+        err = (result.stderr or "").strip()
+        if "authentication is required" in err.lower() or "login required" in err.lower():
+            service = _service_for_url(url) or "<service>"
+            raise RuntimeError(
+                f"yt-dlp could not authenticate:\n{err}\n"
+                f"This site now requires a logged-in session. Refresh cookies with:\n"
+                f"  grab cobalt cookies {cookies_from_browser or '<browser>'}\n"
+                f"(saves a '{service}' entry to ~/.config/grab/cookies.json)"
+            )
+        raise RuntimeError(f"yt-dlp failed:\n{err}")
 
     # Find the downloaded file (skip .info.json sidecar)
     files = sorted(
@@ -182,6 +520,14 @@ def download(
     Tries cobalt first (if api url provided), falls back to yt-dlp.
     Returns a list of MediaInfo for gallery/carousel posts.
     """
+    if is_live_channel_url(url):
+        raise RuntimeError(
+            f"{url} is a live channel page, not a VOD.\n"
+            "Grab a finished broadcast instead:\n"
+            "  twitch: https://www.twitch.tv/videos/<id>  (channel page -> Videos tab)\n"
+            "  kick:   https://kick.com/<channel>/videos/<uuid>"
+        )
+
     if output_dir is None:
         output_dir = Path(tempfile.mkdtemp(prefix="grab_"))
     else:
@@ -190,6 +536,24 @@ def download(
 
     cobalt_api = cobalt_api or os.environ.get("GRAB_COBALT_API")
     path = None
+
+    # Instagram stories/highlights: cobalt has no reliable support, route
+    # straight to yt-dlp with playlist mode so every item in the set comes back.
+    if is_instagram_story(url):
+        log("instagram story/highlight detected")
+        if not cookies_from_browser:
+            log("warning: stories and highlights require Instagram login. "
+                "Set: grab config set cookies_from_browser <browser>")
+        meta = fetch_metadata(url, cookies_from_browser)
+        uploader = (meta or {}).get("uploader") or (meta or {}).get("channel") or ""
+        paths = download_ytdlp_playlist(url, output_dir, cookies_from_browser)
+        infos = []
+        for p in paths:
+            info = probe(p)
+            info.uploader = uploader or None
+            log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
+            infos.append(info)
+        return infos
 
     # Auto-start cobalt for platforms that need it
     if not cobalt_api:
@@ -224,7 +588,22 @@ def download(
             log("cobalt failed, falling back to yt-dlp...")
 
     if path is None:
-        path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
+        try:
+            path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
+        except RuntimeError as e:
+            # Image posts have no video for yt-dlp to grab. Fall back to
+            # gallery-dl, which returns the photo(s) as a gallery.
+            if audio_only or not _is_no_video_error(str(e)):
+                raise
+            log("no video in this post, fetching photos via gallery-dl...")
+            paths = download_gallery_dl(url, output_dir, cookies_from_browser)
+            infos = []
+            for p in paths:
+                info = probe(p)
+                info.uploader = uploader or None
+                log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
+                infos.append(info)
+            return infos
         # yt-dlp .info.json has metadata too
         if not uploader:
             for sj in output_dir.glob("*.info.json"):

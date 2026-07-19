@@ -20,6 +20,9 @@ uv pip install -e ".[transcribe]"    # installs faster-whisper
 # LLM summarization (local via Ollama)
 uv pip install -e ".[summarize]"     # installs ollama python client
 
+# Instagram stories/highlights photo support
+uv pip install -e ".[stories]"       # installs gallery-dl
+
 # Everything
 uv pip install -e ".[all]"
 ```
@@ -125,6 +128,70 @@ grab --batch urls.txt -p discord
 ```
 
 JSON output keeps `path` as the saved file and also includes `folder_path`, so you can choose whether to open the file itself or just its containing folder. Related file fields such as `text_path`, `srt_path`, and `json_path` get matching `*_folder_path` entries.
+
+### Supported platforms
+
+URLs from these platforms route straight to the media pipeline (cobalt where it helps, yt-dlp otherwise):
+
+YouTube, Instagram, Twitter/X, TikTok, Facebook (incl. `fb.watch`), Reddit (incl. `redd.it`), Pinterest, Snapchat, Tumblr, Bluesky, Twitch, Kick, Vimeo, Dailymotion, Rumble, Streamable, Loom, Bilibili, VK, OK.ru, Rutube, Newgrounds, Xiaohongshu, SoundCloud, Bandcamp.
+
+Anything else is classified by file extension or Content-Type (image, PDF, podcast feed) and falls back to the article pipeline for HTML pages.
+
+#### Twitch and Kick VODs
+
+Finished broadcasts download like any other video: pass the VOD link (`twitch.tv/videos/<id>`, `kick.com/<channel>/videos/<uuid>`) or a clip link. Kick sits behind Cloudflare bot protection, so grab installs yt-dlp's `curl-cffi` extra and impersonates a browser for `kick.com` URLs. Bare channel URLs (`twitch.tv/<channel>`, `kick.com/<channel>`) point at the live stream, not a VOD, and are rejected with a hint. Sub-only VODs use the same cookie plumbing as other platforms: `grab cobalt cookies <browser>` picks up your Twitch and Kick sessions.
+
+VODs are long; `grab <vod> -a` downloads the audio-only stream (Twitch exposes one directly) instead of pulling hours of video, which pairs well with `--transcribe`/`--summarize`.
+
+### Images vs videos vs GIFs
+
+grab types every downloaded file and reports it as `media_type` in the JSON output:
+
+- **`image`**: static files (jpg, png, single-frame gif, webp, ...). Resized and converted with ImageMagick.
+- **`gif`**: animated images (multi-frame gif, animated webp/apng). Animated GIFs are compressed with ffmpeg palette generation and stay GIFs; presets never silently turn them into webp or mp4.
+- **`video`**: anything with a real video stream. Compressed with two-pass x264.
+- **`audio`**: audio-only files, including mp3s with embedded cover art.
+
+Twitter/X serves its "GIFs" as looping mp4s; cobalt converts them back to real `.gif` files on download. Gallery and carousel posts can mix photos, videos, and gifs; each item is typed and processed independently.
+
+### Direct images
+
+Direct image URLs (jpg/jpeg/png/webp/gif/heic/avif/bmp/tiff/svg) get their own pipeline. They are downloaded and optionally converted to a different format via ImageMagick.
+
+```bash
+# Save as-is
+grab 'https://example.com/photo.webp'
+
+# Convert format on download
+grab 'https://example.com/photo.webp' --convert jpg
+grab 'https://example.com/anim.gif'   --convert png
+
+# Local files: same flag works
+grab image photo.webp --convert jpg
+grab image photo.png  --resize 1920x1080
+grab image photo.jpg  --preset discord     # squeeze under 10 MB
+```
+
+Detection works either by file extension in the URL path or by the `image/*` Content-Type returned from a HEAD request. URLs that resolve to HTML (such as a Shopify product page) still classify as articles; you need the underlying image CDN URL for direct conversion.
+
+### Article preservation
+
+When grab detects an article URL, it can also push the page to [archive.today](https://archive.ph) and capture a PDF snapshot via headless Chromium. Both are off by default and fail soft (a missing browser or rate-limit will warn but not stop the run).
+
+```bash
+# Per-run flags
+grab "https://example.com/post" --archive --pdf
+
+# Or turn them on globally via config
+grab config set archive_articles true
+grab config set pdf_articles true
+
+# Standalone use
+grab archive submit "https://example.com/post"
+grab archive pdf "https://example.com/post" -o snapshot.pdf
+```
+
+The PDF backend uses any installed Chromium-family browser (`chromium`, `google-chrome`, `brave-browser`, etc.). If you also pass `--vault`, the resulting Obsidian note picks up `archive` and `pdf` fields in its YAML frontmatter and adds the links to the source callout.
 
 ### Transcribe
 
@@ -278,12 +345,32 @@ grab config show                          # show all current settings
 
 ```bash
 grab config set output_dir ~/Pictures/content       # default save directory
+grab config set organize_by_type true                # subfolder per content type (default)
 grab config set cobalt_api https://your-instance     # cobalt API URL
 grab config set default_preset discord               # always compress for a preset
 grab config set default_quality 1080                 # video quality
 grab config set filename_template "{source}_{title}" # naming pattern
 grab config set cookies_from_browser ""              # browser for cookies
 ```
+
+#### Output layout
+
+With `organize_by_type = true` (the default), `output_dir` is split by content kind:
+
+```
+~/Pictures/content/
+  videos/        yt, ig reels, tt, x clips
+  images/        direct image URLs
+  articles/      text + summary
+  documents/     PDFs
+  podcasts/      audio + transcripts
+  stories/
+    ig_someuser_20260531_120015/    one folder per stories/highlights download
+      001_xxx.mp4
+      002_xxx.jpg
+```
+
+Set `organize_by_type = false` to keep everything flat. Passing `-d/--dir` on a single run always overrides the typed routing.
 
 ### Transcription settings
 
@@ -310,9 +397,77 @@ grab config set obsidian_vault ~/obsidian-git-sync   # vault path
 grab config set obsidian_folder reference/videos     # subfolder for notes
 ```
 
+### Article preservation settings
+
+```bash
+grab config set archive_articles true                # auto-submit articles to archive.today
+grab config set pdf_articles true                    # auto-save PDF snapshot of articles
+```
+
 Settings file: `~/.config/grab/config.toml`
 
+## Profiles
+
+Bundle common flag combinations into named profiles in your config file, then apply with `--profile NAME`.
+
+```toml
+# ~/.config/grab/config.toml
+
+[profiles.research]
+vault = true
+archive = true
+pdf = true
+
+[profiles.discord]
+preset = "discord"
+
+[profiles.podcast]
+vault = true
+summarize = true
+language = "en"
+```
+
+```bash
+grab <url> --profile research      # vault + archive + pdf
+grab <url> --profile discord       # compress to 10 MB
+grab <url> --profile podcast --no-archive   # explicit flags always win
+```
+
+Profile values are additive: they fill in for flags you did not pass on the command line. Anything you pass explicitly (including `--no-archive`, `--no-pdf`, etc.) overrides the profile.
+
+Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archive`, `pdf`, `summarize`, `transcribe`, `preset`, `quality`, `convert`, `audio_only`, `no_compress`, `gif`, `gif_fps`, `gif_width`, `keep`, `json`, `language`, `transcribe_backend`, `transcribe_model`, `summarize_backend`, `summarize_model`.
+
+## Shell completion
+
+grab supports tab completion via [argcomplete](https://github.com/kislyuk/argcomplete) (optional dep). Install and activate:
+
+```bash
+uv pip install -e ".[completion]"
+
+# Per-user global activation (one-time setup)
+activate-global-python-argcomplete --user
+
+# Or, eval into one shell session at a time
+eval "$(register-python-argcomplete grab)"
+```
+
+After that, `grab --<TAB>` lists every flag, `grab archive <TAB>` shows subcommands, `grab <url> --convert <TAB>` offers `jpg/jpeg/png/webp`, `grab <url> -p <TAB>` completes preset names, and so on.
+
+## Colored output
+
+grab emits ANSI color codes on stderr when it detects a terminal. Action lines (ending in `...`) are cyan, warnings are yellow, errors are red, and successful results (saved/downloaded/archived/extracted/summary) are green. Streaming progress is dim grey.
+
+Color is disabled automatically when stderr is piped to a file or another process. To override:
+
+```bash
+grab <url> --no-color           # disable for one run
+NO_COLOR=1 grab <url>           # disable globally (https://no-color.org)
+FORCE_COLOR=1 grab <url> | tee  # force-enable when piping
+```
+
 ## Presets
+
+Compress to a site's upload limit with `-p/--preset`. Run `grab presets` to list them in the terminal.
 
 | Preset | Size |
 |---|---|
@@ -321,7 +476,18 @@ Settings file: `~/.config/grab/config.toml`
 | `telegram` | 50 MB |
 | `email` | 25 MB |
 | `twitter` | 512 MB |
-| Any number | That many MB |
+
+Custom sizes work anywhere a preset name does. A bare number means megabytes; KB/MB/GB units and decimals are accepted:
+
+```bash
+grab <url> -p discord      # 10 MB target
+grab <url> -p 8            # 8 MB
+grab <url> -p 25MB         # units are case-insensitive (25mb, 25M, ...)
+grab <url> -p 500KB
+grab <url> -p 1.5GB
+```
+
+Typos are caught before the download starts, with a did-you-mean suggestion (`-p discrod` suggests `discord`). If a saved file comes out over 10 MB and no preset was in play, grab prints a one-line tip about `-p` so the flag is discoverable when it matters.
 
 ## Modules
 
@@ -332,6 +498,8 @@ python -m grab.download <url>                    # download → JSON
 python -m grab.probe video.mp4                   # file metadata → JSON
 python -m grab.compress file.mp4 --preset discord  # compress video
 python -m grab.image photo.jpg --max-bytes 1048576 # optimize image
+python -m grab.image photo.webp --convert jpg     # convert format
+python -m grab.image https://x.com/img.webp -d .  # download an image URL
 python -m grab.gif video.mp4 --fps 15 --width 480  # video → GIF
 python -m grab.transcribe video.mp4              # speech → text
 python -m grab.summarize transcript.srt          # text → summary
@@ -339,6 +507,8 @@ python -m grab.obsidian summary.md --vault ~/vault  # summary → Obsidian note
 python -m grab.naming <url>                      # generate clean filename
 python -m grab.presets                           # list all presets
 python -m grab.cobalt status                     # cobalt container status
+python -m grab.archive submit <url>              # push to archive.today
+python -m grab.archive pdf <url> -o file.pdf     # capture PDF via headless Chromium
 python -m grab.config show                       # show config
 ```
 
@@ -355,6 +525,31 @@ grab cobalt pull
 grab "https://www.instagram.com/reel/abc123"
 # grab will: start cobalt → download → stop cobalt
 ```
+
+### Instagram stories and highlights
+
+Stories and highlights bypass cobalt (which has no reliable support for them) and use yt-dlp directly. Both require a logged-in Instagram session:
+
+```bash
+grab "https://www.instagram.com/stories/someuser/"            # all active stories
+grab "https://www.instagram.com/stories/someuser/123456789/"  # a single story
+grab "https://www.instagram.com/stories/highlights/12345/"    # all items in a highlight
+```
+
+Cookie source is auto-resolved in this order:
+
+1. `~/.config/grab/cookies.json` if it has an `instagram` entry (preferred — same cookies cobalt uses, no keyring access required).
+2. `cookies_from_browser` as a fallback (`grab config set cookies_from_browser chrome|brave|firefox|zen|...`).
+
+Each URL resolves to a gallery (multiple files), so output is a JSON array and standard compression/preset flags apply to every item.
+
+**Photos in stories require gallery-dl.** yt-dlp downloads videos reliably but drops photo-only items (its format selector doesn't match images). Install the `[stories]` extra to enable a supplemental gallery-dl pass that fills them in:
+
+```bash
+uv pip install -e ".[stories]"
+```
+
+Without gallery-dl, story/highlight downloads will skip photos and log a hint.
 
 ### Platform cookies
 
@@ -391,10 +586,13 @@ When `cobalt_api` is set, grab uses that URL directly and skips auto container m
 
 - **Python 3.11+**
 - **ffmpeg/ffprobe** — video compression and probing
-- **yt-dlp** — media downloading
 - **ImageMagick** — image processing
-- **httpx** — HTTP client (for cobalt API)
 - **Docker** — (optional) for auto cobalt container management
+
+Installed automatically as Python dependencies:
+
+- **yt-dlp** — media downloading (bundled so it stays current; an outdated system yt-dlp gets blocked by site WAFs)
+- **httpx** — HTTP client (for cobalt API)
 
 This project is not affiliated with cobalt.
 

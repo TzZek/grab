@@ -13,6 +13,11 @@ from pathlib import Path
 
 from grab import MediaInfo, log
 
+# Image formats that can hold more than one frame. A multi-frame file here is
+# an animation (gif/apng/animated webp/avif), which grab treats as its own
+# media type ("gif") so it routes through ffmpeg instead of ImageMagick.
+ANIMATABLE_IMAGE_EXTENSIONS = {".gif", ".png", ".apng", ".webp", ".avif"}
+
 
 def probe(path: str | Path) -> MediaInfo:
     """Run ffprobe on a file and return structured MediaInfo."""
@@ -40,17 +45,27 @@ def probe(path: str | Path) -> MediaInfo:
     fmt = data.get("format", {})
     streams = data.get("streams", [])
 
-    video = next((s for s in streams if s["codec_type"] == "video"), None)
+    # Embedded cover art (mp3/m4a/flac album art) shows up as a video stream
+    # with the attached_pic disposition; skip it or audio files probe as video.
+    video = next((s for s in streams if s["codec_type"] == "video"
+                  and not s.get("disposition", {}).get("attached_pic")), None)
     audio = next((s for s in streams if s["codec_type"] == "audio"), None)
 
     duration = None
     if "duration" in fmt:
         duration = float(fmt["duration"])
 
-    # Detect media type
-    from grab.image import IMAGE_EXTENSIONS
-    if path.suffix.lower() in IMAGE_EXTENSIONS:
-        media_type = "image"
+    # Detect media type: image extensions split into static ("image") and
+    # animated ("gif") so gifs keep their format through the pipeline.
+    # Frame counting goes through ImageMagick (is_animated) because ffprobe
+    # cannot demux animated webp on all builds.
+    from grab.image import IMAGE_EXTENSIONS, is_animated
+    suffix = path.suffix.lower()
+    if suffix in IMAGE_EXTENSIONS:
+        if suffix in ANIMATABLE_IMAGE_EXTENSIONS and is_animated(path):
+            media_type = "gif"
+        else:
+            media_type = "image"
     elif video and duration and duration > 0:
         media_type = "video"
     elif audio:

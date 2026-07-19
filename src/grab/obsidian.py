@@ -141,10 +141,17 @@ def write_note(
         pages = meta.get("pages") or ""
         fm_lines.append(f'pages: {pages}')
     elif content_type == "article-note":
+        # archive_source goes right after source so the two URLs read as a pair
+        archive_url = meta.get("archive_url") or ""
+        if archive_url:
+            fm_lines.append(f'archive_source: "{archive_url}"')
         date = meta.get("date") or ""
         sitename = meta.get("sitename") or ""
         fm_lines.append(f'date: "{date}"')
         fm_lines.append(f'site: "{sitename}"')
+        pdf_path = meta.get("pdf_path") or ""
+        if pdf_path:
+            fm_lines.append(f'pdf: "{pdf_path}"')
     elif content_type == "podcast-note":
         date = meta.get("date") or ""
         show = meta.get("show") or ""
@@ -186,6 +193,14 @@ def write_note(
             info_parts.append(f"**Site:** {sitename}")
         if url:
             info_parts.append(f"**URL:** {url}")
+        archive_url = meta.get("archive_url") or ""
+        if archive_url:
+            info_parts.append(f"**Archive:** {archive_url}")
+        pdf_path = meta.get("pdf_path") or ""
+        if pdf_path:
+            # The PDF lives outside the vault, so use a file:// link rather
+            # than a [[wikilink]] (which would only resolve in-vault).
+            info_parts.append(f"**PDF:** [{Path(pdf_path).name}](file://{quote(pdf_path)})")
     elif content_type == "podcast-note":
         show = meta.get("show") or ""
         if show:

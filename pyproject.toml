@@ -5,6 +5,12 @@ description = "Download and compress media for target platforms"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27",
+    # Core download engine. Pinned recent because outdated yt-dlp gets blocked
+    # by site WAFs (e.g. Reddit "403 Blocked"); bundling it in grab's own env
+    # keeps it current and independent of any stale system yt-dlp on PATH.
+    # The curl-cffi extra enables --impersonate, required for sites behind
+    # Cloudflare TLS-fingerprint checks (kick.com returns 403 without it).
+    "yt-dlp[curl-cffi]>=2026.6",
 ]
 
 [project.scripts]
@@ -15,7 +21,9 @@ transcribe = ["faster-whisper>=1.0"]
 summarize = ["ollama>=0.4"]
 pdf = ["pymupdf>=1.24"]
 article = ["trafilatura>=1.6"]
-all = ["grab[transcribe,summarize,pdf,article]"]
+stories = ["gallery-dl>=1.27"]
+completion = ["argcomplete>=3.0"]
+all = ["grab[transcribe,summarize,pdf,article,stories,completion]"]
 
 [build-system]
 requires = ["hatchling"]

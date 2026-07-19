@@ -39,12 +39,14 @@ class ArticleInfo:
     sitename: str
     description: str
     path: str | None = None
+    pdf_path: str | None = None
+    archive_url: str | None = None
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in asdict(self).items() if v}
         d.pop("text", None)
         d["text_chars"] = len(self.text)
-        return add_folder_paths(d, "path")
+        return add_folder_paths(d, "path", "pdf_path")
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2)

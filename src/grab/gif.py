@@ -69,7 +69,8 @@ def _generate_gif(
     if duration is not None:
         time_args += ["-t", str(duration)]
 
-    filters = f"fps={fps},scale={width}:-1:flags=lanczos"
+    # min() so small inputs are never upscaled (preset widths can exceed the source)
+    filters = f"fps={fps},scale='min(iw,{width})':-1:flags=lanczos"
 
     # Pass 1: generate palette
     _run_ffmpeg([

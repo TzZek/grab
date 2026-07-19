@@ -29,22 +29,31 @@ PORT = 9000
 API_URL = f"http://localhost:{PORT}"
 COOKIES_PATH = Path("~/.config/grab/cookies.json").expanduser()
 
-# Platforms where yt-dlp needs auth but cobalt handles natively
+# Platforms where yt-dlp needs auth but cobalt handles natively.
+# Reddit is intentionally NOT here: cobalt's Reddit fetch currently fails
+# (error.api.fetch.fail), while yt-dlp handles it fine once given the decrypted
+# reddit cookies from cookies.json (see _ytdlp_cookie_args in download.py).
 COBALT_DOMAINS = {
     "instagram.com",
     "twitter.com", "x.com",
     "tiktok.com",
-    "facebook.com",
+    "facebook.com", "fb.watch",
     "pinterest.com",
     "snapchat.com",
+    "xiaohongshu.com",
 }
 
-# Map cobalt cookie keys to domains we extract from browser
+# Map cobalt cookie keys to domains we extract from browser.
+# twitch/kick are yt-dlp-only services: their entries exist for the
+# cookies.json -> Netscape re-emit path (sub-only VODs); cobalt itself
+# ignores keys it doesn't know.
 _COOKIE_DOMAINS = {
     "twitter": [".x.com", ".twitter.com"],
     "instagram": [".instagram.com"],
     "reddit": [".reddit.com"],
     "youtube": [".youtube.com"],
+    "twitch": [".twitch.tv"],
+    "kick": [".kick.com"],
 }
 
 _auto_started = False
@@ -52,9 +61,13 @@ _auto_started = False
 
 def needs_cobalt(url: str) -> bool:
     """Check if URL is from a platform that benefits from cobalt."""
-    domain = urlparse(url).netloc.lower()
+    parsed = urlparse(url)
+    domain = parsed.netloc.lower()
     if domain.startswith("www."):
         domain = domain[4:]
+    # Instagram stories/highlights: yt-dlp handles them, cobalt does not.
+    if "instagram.com" in domain and parsed.path.lstrip("/").startswith("stories/"):
+        return False
     return any(domain == d or domain.endswith("." + d) for d in COBALT_DOMAINS)
 
 
@@ -260,6 +273,45 @@ def extract_cookies(browser: str) -> dict[str, list[str]]:
             cobalt_cookies[service] = [cookie_str]
 
     return cobalt_cookies
+
+
+def build_netscape_cookies(service: str, domain: str | None = None) -> str | None:
+    """Convert cookies.json[service] to Netscape cookies.txt format.
+
+    yt-dlp's --cookies-from-browser depends on the system keyring (or a
+    chromium fallback key) to decrypt browser cookies, which fails in headless
+    sessions or after recent browser updates. cookies.json holds already
+    decrypted cookies, so we re-emit them in yt-dlp's expected format.
+
+    Returns the file content, or None if cookies.json is missing or the
+    service has no entry.
+    """
+    if not COOKIES_PATH.exists():
+        return None
+    try:
+        data = json.loads(COOKIES_PATH.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    entries = data.get(service)
+    if not entries:
+        return None
+
+    domain = domain or f".{service}.com"
+    expires = 2_147_483_647  # 2038-01-19, max signed 32-bit unix timestamp
+
+    lines = ["# Netscape HTTP Cookie File", ""]
+    for cookie_str in entries:
+        for pair in cookie_str.split(";"):
+            pair = pair.strip()
+            if "=" not in pair:
+                continue
+            name, value = pair.split("=", 1)
+            name, value = name.strip(), value.strip()
+            if not name:
+                continue
+            lines.append("\t".join([domain, "TRUE", "/", "TRUE", str(expires), name, value]))
+
+    return "\n".join(lines) + "\n"
 
 
 def sync_cookies(browser: str) -> bool:

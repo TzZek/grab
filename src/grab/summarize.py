@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
-from grab import log, vlog
+from grab import log, vlog, dim
 from grab.util import add_folder_paths, parse_srt
 
 DEFAULT_PROMPT = """/no_think
@@ -256,7 +256,7 @@ class _StreamProgress:
         else:
             rate = self.tokens / elapsed if elapsed > 0 else 0.0
             msg = f"  [{self.tokens} tokens, {elapsed:.1f}s, {rate:.1f} tok/s]"
-        sys.stderr.write(f"\r\033[K{msg}")
+        sys.stderr.write(f"\r\033[K{dim(msg)}")
         sys.stderr.flush()
 
 

@@ -81,6 +81,24 @@ def add_folder_paths(data: dict, *path_keys: str) -> dict:
     return data
 
 
+def ytdlp_cmd() -> list[str]:
+    """Resolve how to invoke yt-dlp.
+
+    Prefers `python -m yt_dlp` from grab's own environment so the version grab
+    pins (a declared dependency) is used instead of whatever `yt-dlp` happens to
+    be on PATH. That PATH binary is often a stale system package, and an
+    outdated yt-dlp gets blocked by the Reddit/YouTube edge WAFs ("403 Blocked",
+    "your IP address is unable to access the Reddit API"). Falls back to the
+    `yt-dlp` binary on PATH when the module isn't importable.
+    """
+    import importlib.util
+    import sys
+    if importlib.util.find_spec("yt_dlp") is not None:
+        return [sys.executable, "-m", "yt_dlp"]
+    binary = shutil.which("yt-dlp")
+    return [binary] if binary else ["yt-dlp"]
+
+
 @contextmanager
 def temp_dir(prefix: str = "grab_") -> Iterator[Path]:
     """Create a temporary directory that is cleaned up on exit."""

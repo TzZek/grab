@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log
-from grab.util import add_folder_paths, format_duration, sanitize_filename
+from grab.util import add_folder_paths, format_duration, sanitize_filename, ytdlp_cmd
 
 _HEADERS = {"User-Agent": "Mozilla/5.0"}
 
@@ -127,7 +127,7 @@ def _download_via_ytdlp(url: str, output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     template = str(output_dir / "%(title)s.%(ext)s")
 
-    cmd = ["yt-dlp", "-x", "--audio-format", "mp3", "--write-info-json",
+    cmd = [*ytdlp_cmd(), "-x", "--audio-format", "mp3", "--write-info-json",
            "-o", template, url]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:

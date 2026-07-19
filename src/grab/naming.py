@@ -18,14 +18,27 @@ SOURCE_PATTERNS = {
     "instagram": (r"instagram\.com", "ig"),
     "twitter": (r"(twitter\.com|x\.com)", "x"),
     "tiktok": (r"tiktok\.com", "tt"),
-    "reddit": (r"reddit\.com", "reddit"),
+    "reddit": (r"(reddit\.com|redd\.it)", "reddit"),
     "twitch": (r"twitch\.tv", "twitch"),
+    "kick": (r"kick\.com", "kick"),
     "vimeo": (r"vimeo\.com", "vimeo"),
-    "facebook": (r"facebook\.com", "fb"),
+    "facebook": (r"(facebook\.com|fb\.watch)", "fb"),
     "pinterest": (r"pinterest\.com", "pin"),
     "tumblr": (r"tumblr\.com", "tumblr"),
+    "bluesky": (r"bsky\.app", "bsky"),
+    "snapchat": (r"snapchat\.com", "snap"),
     "soundcloud": (r"soundcloud\.com", "sc"),
+    "bandcamp": (r"bandcamp\.com", "bc"),
     "bilibili": (r"bilibili\.com", "bili"),
+    "dailymotion": (r"dailymotion\.com", "dm"),
+    "rumble": (r"rumble\.com", "rumble"),
+    "streamable": (r"streamable\.com", "streamable"),
+    "loom": (r"loom\.com", "loom"),
+    "vk": (r"vk\.com", "vk"),
+    "ok": (r"ok\.ru", "ok"),
+    "rutube": (r"rutube\.ru", "rutube"),
+    "newgrounds": (r"newgrounds\.com", "ng"),
+    "xiaohongshu": (r"xiaohongshu\.com", "xhs"),
 }
 
 
@@ -44,8 +57,14 @@ _PATH_KEYWORDS = {
     "status", "i",  # twitter/x
     "watch", "shorts", "channel", "c", "user", "playlist",  # youtube
     "video", "t",  # tiktok
-    "comments", "r",  # reddit
+    "comments", "r", "u",  # reddit
     "videos",  # facebook
+    "profile", "post",  # bluesky
+    "share",  # loom
+    "track", "album",  # bandcamp
+    "portal",  # newgrounds
+    "explore",  # xiaohongshu
+    "spotlight",  # snapchat
 }
 
 
@@ -69,6 +88,10 @@ def extract_username(url: str) -> str:
         # But instagram.com/reel/ID has no username
         if len(parts) >= 3 and parts[1] in ("reel", "reels", "p", "tv"):
             return parts[0].lstrip("@")
+        # instagram.com/stories/{username}/ or /stories/{username}/{story_id}/
+        # /stories/highlights/{id}/ has no username in the URL itself.
+        if len(parts) >= 2 and parts[0] == "stories" and parts[1] != "highlights":
+            return parts[1].lstrip("@")
         return ""
 
     if source == "x":
@@ -89,6 +112,23 @@ def extract_username(url: str) -> str:
             return parts[0].lstrip("@")
         if len(parts) >= 2 and parts[0] in ("c", "channel", "user"):
             return parts[1]
+        return ""
+
+    if source == "bsky":
+        # bsky.app/profile/{handle}/post/{id}
+        if len(parts) >= 2 and parts[0] == "profile":
+            return parts[1].lstrip("@")
+        return ""
+
+    if source == "tumblr":
+        # {username}.tumblr.com/post/... or tumblr.com/{username}/{post_id}
+        host = urlparse(url).netloc.lower()
+        if host.endswith(".tumblr.com"):
+            sub = host.rsplit(".tumblr.com", 1)[0]
+            if sub and sub != "www":
+                return sub
+        if len(parts) >= 2 and parts[0] not in _PATH_KEYWORDS:
+            return parts[0].lstrip("@")
         return ""
 
     # Generic: first path segment if it looks like a username

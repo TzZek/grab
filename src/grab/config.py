@@ -37,30 +37,72 @@ DEFAULTS = {
     "obsidian_podcast_folder": "reference/podcasts",
     "auto_tags": "true",
     "auto_tags_taxonomy": "",
+    "archive_articles": "false",
+    "pdf_articles": "false",
+    "organize_by_type": "true",
 }
 
 
+def _read_raw() -> dict:
+    """Read the raw TOML file (returns {} if missing)."""
+    if not CONFIG_FILE.exists():
+        return {}
+    with open(CONFIG_FILE, "rb") as f:
+        return tomllib.load(f)
+
+
 def load() -> dict:
-    """Load config from file, merged with defaults."""
+    """Load flat-scalar config from file, merged with defaults.
+
+    Nested tables like [profiles.NAME] are excluded; use load_profiles().
+    """
     config = dict(DEFAULTS)
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE, "rb") as f:
-            user = tomllib.load(f)
-        config.update(user)
+    raw = _read_raw()
+    for key, value in raw.items():
+        if isinstance(value, dict):
+            continue  # nested tables (e.g. [profiles]) handled separately
+        config[key] = value
     return config
 
 
+def load_profiles() -> dict:
+    """Load the [profiles.*] table from the config file.
+
+    Returns a dict mapping profile name → dict of CLI flag values.
+    Empty dict if no profiles defined.
+    """
+    raw = _read_raw()
+    profiles = raw.get("profiles", {})
+    return profiles if isinstance(profiles, dict) else {}
+
+
 def save(config: dict) -> None:
-    """Write config dict to TOML file."""
+    """Write config dict to TOML, preserving any existing [profiles] tables."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     lines = []
     for key, value in config.items():
+        if isinstance(value, dict):
+            continue  # nested tables are emitted at the bottom
         if isinstance(value, bool):
             lines.append(f"{key} = {'true' if value else 'false'}")
         elif isinstance(value, int):
             lines.append(f"{key} = {value}")
         else:
             lines.append(f'{key} = "{value}"')
+    # Preserve [profiles] tables verbatim (we don't manage them via 'config set')
+    profiles = load_profiles()
+    for name, entries in profiles.items():
+        if not isinstance(entries, dict):
+            continue
+        lines.append("")
+        lines.append(f"[profiles.{name}]")
+        for k, v in entries.items():
+            if isinstance(v, bool):
+                lines.append(f"{k} = {'true' if v else 'false'}")
+            elif isinstance(v, int):
+                lines.append(f"{k} = {v}")
+            else:
+                lines.append(f'{k} = "{v}"')
     CONFIG_FILE.write_text("\n".join(lines) + "\n")
 
 
