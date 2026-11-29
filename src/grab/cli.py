@@ -307,6 +307,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
             prefix=config.get("note_summary_prefix", "SUM"),
             transcript_prefix=config.get("note_transcript_prefix", "TRAN"),
             title_max=int(config.get("note_title_max", "60") or 60),
+            transcript_folder=config.get("obsidian_transcript_folder", ""),
         )
         if not args.json:
             print_link(vault, note_path)

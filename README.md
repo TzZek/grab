@@ -339,6 +339,7 @@ Configurable:
 note_summary_prefix = "SUM"
 note_transcript_prefix = "TRAN"
 note_title_max = "60"
+obsidian_transcript_folder = "reference/transcripts"   # empty = next to the summary
 ```
 
 Notes include:

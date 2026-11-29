@@ -34,6 +34,8 @@ DEFAULTS = {
     "obsidian_pdf_folder": "reference/documents",
     "obsidian_article_folder": "reference/articles",
     "obsidian_podcast_folder": "reference/podcasts",
+    # Where transcript notes go; empty = same folder as the summary note.
+    "obsidian_transcript_folder": "",
     # Vault note filenames: "<prefix> <title cut to note_title_max chars>".
     "note_summary_prefix": "SUM",
     "note_transcript_prefix": "TRAN",

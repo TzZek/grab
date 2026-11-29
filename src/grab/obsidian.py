@@ -158,6 +158,7 @@ def write_note(
     prefix: str = DEFAULT_SUMMARY_PREFIX,
     transcript_prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
     title_max: int = DEFAULT_TITLE_MAX,
+    transcript_folder: str = "",
 ) -> Path:
     """Write a summary as an Obsidian note with YAML frontmatter.
 
@@ -167,6 +168,9 @@ def write_note(
     auto_tags: topic tags from LLM summarization to merge into frontmatter.
     prefix / transcript_prefix: short markers at the front of each filename.
     title_max: cap on the title part of the filename.
+    transcript_folder: vault folder for the transcript note; defaults to the
+        summary's folder. Wikilinks resolve by name, so the backlink works
+        from any folder.
     """
     meta, title = _resolve_meta(media_path, meta)
     author = meta.get("channel") or meta.get("uploader") or meta.get("author") or ""
@@ -221,7 +225,8 @@ def write_note(
     # Write transcript companion note if provided
     transcript_link = ""
     if transcript:
-        t_path = write_transcript(transcript, vault_path, folder, media_path, meta,
+        t_path = write_transcript(transcript, vault_path, transcript_folder or folder,
+                                  media_path, meta,
                                   prefix=transcript_prefix, title_max=title_max)
         transcript_link = f"\n**Full transcript:** [[{t_path.stem}]]\n"
 
