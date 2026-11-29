@@ -10,20 +10,28 @@ dependencies = [
     # keeps it current and independent of any stale system yt-dlp on PATH.
     # The curl-cffi extra enables --impersonate, required for sites behind
     # Cloudflare TLS-fingerprint checks (kick.com returns 403 without it).
-    "yt-dlp[curl-cffi]>=2026.6",
+    "yt-dlp[curl-cffi]>=2026.11",
+    # The default config enables transcription and summarization, so these
+    # are core: a fresh install used to crash with ModuleNotFoundError.
+    "faster-whisper>=1.0",
+    "ollama>=0.4",
+    # Interactive form UI (`grab` with no arguments / `grab ui`).
+    "textual>=8.0",
+    # URL auto-detection routes PDFs and articles here without any opt-in,
+    # so the extractors must be present or a plain `grab <url>` crashes.
+    "pymupdf>=1.24",
+    "trafilatura>=1.6",
+    # Second-opinion extractor for pages where trafilatura grabs a sidebar.
+    "readability-lxml>=0.8",
 ]
 
 [project.scripts]
 grab = "grab.cli:main"
 
 [project.optional-dependencies]
-transcribe = ["faster-whisper>=1.0"]
-summarize = ["ollama>=0.4"]
-pdf = ["pymupdf>=1.24"]
-article = ["trafilatura>=1.6"]
 stories = ["gallery-dl>=1.27"]
 completion = ["argcomplete>=3.0"]
-all = ["grab[transcribe,summarize,pdf,article,stories,completion]"]
+all = ["grab[stories,completion]"]
 
 [build-system]
 requires = ["hatchling"]

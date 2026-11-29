@@ -9,9 +9,9 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 
 def sanitize_filename(name: str, max_len: int = 80, fallback: str = "untitled") -> str:
@@ -19,7 +19,7 @@ def sanitize_filename(name: str, max_len: int = 80, fallback: str = "untitled") 
     return re.sub(r'[\\/*?:"<>|]', "", name)[:max_len].strip() or fallback
 
 
-def format_duration(seconds: int | float | str | None) -> str:
+def format_duration(seconds: float | str | None) -> str:
     """Format a duration as human-readable 'Xh XXm' or 'Xm XXs'.
 
     Accepts int/float seconds, a string (returned as-is if it contains ':',
@@ -39,7 +39,7 @@ def format_duration(seconds: int | float | str | None) -> str:
     return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
 
 
-def human_size(n: int | float) -> str:
+def human_size(n: float) -> str:
     """Format a byte count as a human-readable string (KB/MB/GB)."""
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024:
@@ -94,9 +94,18 @@ def ytdlp_cmd() -> list[str]:
     import importlib.util
     import sys
     if importlib.util.find_spec("yt_dlp") is not None:
-        return [sys.executable, "-m", "yt_dlp"]
-    binary = shutil.which("yt-dlp")
-    return [binary] if binary else ["yt-dlp"]
+        base = [sys.executable, "-m", "yt_dlp"]
+    else:
+        binary = shutil.which("yt-dlp")
+        base = [binary] if binary else ["yt-dlp"]
+    # Since late 2026 YouTube's "n challenge" is solved by an external JS
+    # challenge-solver script that yt-dlp fetches on demand and runs with a
+    # local JS runtime (deno/node/bun). Without it yt-dlp warns that formats
+    # may be missing and eventually downloads fail outright. Only opt in when
+    # a runtime exists; otherwise the flag just adds noise.
+    if any(shutil.which(rt) for rt in ("deno", "node", "bun")):
+        base += ["--remote-components", "ejs:github"]
+    return base
 
 
 @contextmanager
