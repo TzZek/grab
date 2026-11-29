@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from grab import MediaInfo, log
+from grab import MediaInfo
 
 # Image formats that can hold more than one frame. A multi-frame file here is
 # an animation (gif/apng/animated webp/avif), which grab treats as its own

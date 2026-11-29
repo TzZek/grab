@@ -8,7 +8,6 @@ Run directly: python -m grab.gif video.mp4 -o output.gif
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 from grab import MediaInfo, log

@@ -22,14 +22,14 @@ from pathlib import Path
 
 import grab
 from grab import dim, log
+from grab.compress import compress
 from grab.config import load as load_config
 from grab.download import download
-from grab.probe import probe
-from grab.compress import compress
-from grab.image import is_image, resize_image
 from grab.gif import to_gif
-from grab.naming import generate_filename, deduplicate
-from grab.presets import resolve_preset, MB, PRESETS
+from grab.image import is_image, resize_image
+from grab.naming import deduplicate, generate_filename
+from grab.presets import MB, PRESETS, resolve_preset
+from grab.probe import probe
 from grab.util import human_size
 
 
@@ -70,6 +70,7 @@ def _story_session_name(url: str) -> str:
 
 _EXAMPLES = """\
 Examples:
+  grab                                  open the interactive UI (also: grab ui)
   grab <url>                            download, auto-detect content type
   grab <url> --vault                    full pipeline + Obsidian note
   grab <url> --vault --archive --pdf    also preserve to archive.today + PDF
@@ -261,7 +262,8 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
                         output_path: Path, meta: dict | None = None,
                         media_path: Path | None = None) -> None:
     """Shared summarize → obsidian pipeline for all content types."""
-    from grab.summarize import summarize as run_summarize, get_default_prompt
+    from grab.summarize import get_default_prompt
+    from grab.summarize import summarize as run_summarize
 
     prompt_type = {"pdf-note": "document", "article-note": "article",
                    "podcast-note": "podcast", "video-note": "video"}.get(content_type, "video")
@@ -276,6 +278,13 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
         api_base=config.get("summarize_api_base", ""),
         api_key=config.get("summarize_api_key", ""),
         taxonomy=taxonomy, auto_tags=do_auto_tags,
+        meta=meta,
+        num_ctx=int(config.get("summarize_num_ctx", "32768") or 32768),
+        tags_backend=config.get("tags_backend", "llm"),
+        tags_api_base=config.get("tags_api_base", ""),
+        tags_model=config.get("tags_model", ""),
+        tags_api_key=config.get("tags_api_key", ""),
+        tags_threshold=float(config.get("tags_threshold", "0.5") or 0.5),
     )
     if not args.json:
         log(f"summary: {s_info.path}")
@@ -285,7 +294,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
         if not vault_path:
             log("error: no obsidian_vault configured. Run: grab config set obsidian_vault /path/to/vault")
             return
-        from grab.obsidian import write_note, print_link
+        from grab.obsidian import print_link, write_note
         vault = Path(vault_path)
         note_meta = dict(meta or {})
         note_meta.setdefault("source", url)
@@ -295,6 +304,9 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
             media_path=media_path, meta=note_meta,
             transcript=text, content_type=content_type,
             auto_tags=s_info.tags,
+            prefix=config.get("note_summary_prefix", "SUM"),
+            transcript_prefix=config.get("note_transcript_prefix", "TRAN"),
+            title_max=int(config.get("note_title_max", "60") or 60),
         )
         if not args.json:
             print_link(vault, note_path)
@@ -307,13 +319,18 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
     if not do_transcribe:
         return
 
+    from grab.obsidian import load_video_metadata
+    from grab.transcribe import metadata_prompt
     from grab.transcribe import transcribe as run_transcribe
+    meta = load_video_metadata(final_path)
+    meta["source"] = url
     t_info = run_transcribe(
         input_path=final_path, url=url,
         backend=args.transcribe_backend or config.get("transcribe_backend", "faster-whisper"),
         model=args.transcribe_model or config.get("transcribe_model", "base"),
         language=args.language or config.get("transcribe_language", ""),
         output_dir=final_path.parent,
+        initial_prompt=metadata_prompt(meta),
     )
     if not args.json:
         log(f"transcript: {len(t_info.text)} chars via {t_info.source}")
@@ -323,7 +340,7 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
             text=t_info.text, url=url, args=args, config=config,
             content_type="video-note", folder_key="obsidian_folder",
             default_folder="reference/videos", output_path=final_path.with_suffix(".summary.md"),
-            media_path=final_path,
+            media_path=final_path, meta=meta,
         )
 
 
@@ -496,7 +513,7 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
 
 
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
-    from grab.detect import detect, DetectionError, PDF, IMAGE, ARTICLE, PODCAST, MEDIA
+    from grab.detect import ARTICLE, IMAGE, PDF, PODCAST, DetectionError, detect
 
     try:
         content_type = detect(url)
@@ -607,6 +624,8 @@ _SUBCOMMANDS = {
     "cobalt": ("grab.cobalt", "main", "grab-cobalt"),
     "archive": ("grab.archive", "main", "grab-archive"),
     "presets": ("grab.presets", "main", "grab-presets"),
+    "tags": ("grab.tags", "main", "grab tags"),
+    "ui": ("grab.tui", "main", "grab ui"),
 }
 
 
@@ -616,6 +635,13 @@ def main() -> None:
         from importlib import import_module
         sys.argv = [prog] + sys.argv[2:]
         getattr(import_module(mod_name), func_name)()
+        return
+
+    if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+        # Bare `grab` in a terminal opens the UI; piping/scripts still get --help.
+        from grab.tui import main as tui_main
+        sys.argv = ["grab ui"]
+        tui_main()
         return
 
     parser = build_parser()
@@ -656,13 +682,39 @@ def main() -> None:
             log(f"error: {e}")
             sys.exit(2)
 
-    if args.batch:
-        run_batch(args.batch, args, config)
-    elif args.url:
-        run_single(args.url, args, config)
-    else:
+    if not args.batch and not args.url:
         parser.print_help()
         sys.exit(1)
+    try:
+        if args.batch:
+            run_batch(args.batch, args, config)
+        else:
+            run_single(args.url, args, config)
+    except KeyboardInterrupt:
+        log("interrupted")
+        sys.exit(130)
+    except Exception as e:
+        if args.verbose:
+            raise
+        log(f"error: {_describe_error(e)}")
+        log("(run with -v for the full traceback)")
+        sys.exit(1)
+
+
+def _describe_error(e: Exception) -> str:
+    """Turn the common failure types into a sentence a user can act on."""
+    import httpx
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        hint = {403: "the site refused the request (login, cookies, or bot protection)",
+                404: "not found (check the URL)", 429: "rate limited, try again later"}.get(code, "")
+        return f"HTTP {code} for {e.request.url}" + (f": {hint}" if hint else "")
+    if isinstance(e, httpx.TransportError):
+        return f"network error: {e}"
+    if isinstance(e, FileNotFoundError):
+        return f"missing file or program: {e.filename or e}"
+    text = str(e).strip() or e.__class__.__name__
+    return text
 
 
 if __name__ == "__main__":

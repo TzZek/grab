@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -112,8 +112,7 @@ def _download_audio(audio_url: str, output_dir: Path, filename: str = "") -> Pat
 
     with httpx.stream("GET", audio_url, follow_redirects=True, timeout=120, headers=_HEADERS) as stream:
         with open(out_path, "wb") as f:
-            for chunk in stream.iter_bytes(chunk_size=65536):
-                f.write(chunk)
+            f.writelines(stream.iter_bytes(chunk_size=65536))
 
     log(f"downloaded: {out_path.name} ({out_path.stat().st_size / 1024:.0f} KB)")
     return out_path

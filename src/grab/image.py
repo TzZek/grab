@@ -11,7 +11,6 @@ Run directly: grab image photo.png --max-bytes 10485760
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -239,8 +238,7 @@ def download_image(url: str, output_dir: Path) -> Path:
 
         out_path = output_dir / filename
         with open(out_path, "wb") as f:
-            for chunk in stream.iter_bytes(chunk_size=65536):
-                f.write(chunk)
+            f.writelines(stream.iter_bytes(chunk_size=65536))
 
     log(f"downloaded: {out_path.name} ({human_size(out_path.stat().st_size)})")
     return out_path

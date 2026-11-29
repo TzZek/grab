@@ -21,7 +21,6 @@ from grab import MediaInfo, log, vlog
 from grab.probe import probe
 from grab.util import human_size, ytdlp_cmd
 
-
 # Instagram stories and highlights. yt-dlp handles these but needs a logged-in
 # session; cobalt has no reliable support, so we bypass it for these URLs.
 # Examples:
@@ -50,8 +49,7 @@ def _ytdlp_impersonate_args(url: str) -> list[str]:
     """Return --impersonate args for domains behind TLS-fingerprint checks."""
     from urllib.parse import urlparse
     host = urlparse(url).netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
+    host = host.removeprefix("www.")
     if not any(host == d or host.endswith("." + d) for d in _IMPERSONATE_DOMAINS):
         return []
     import importlib.util
@@ -72,11 +70,10 @@ _LIVE_CHANNEL_HOSTS = {"twitch.tv", "kick.com"}
 
 def is_live_channel_url(url: str) -> bool:
     """Match twitch.tv/<channel> and kick.com/<channel> live-stream URLs."""
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import parse_qs, urlparse
     parsed = urlparse(url)
     host = parsed.netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
+    host = host.removeprefix("www.")
     if host not in _LIVE_CHANNEL_HOSTS:
         return False
     if "clip" in parse_qs(parsed.query):
@@ -167,8 +164,7 @@ def download_cobalt(
             out_path = output_dir / stem
         out_path = out_path.with_suffix(ext)
         with open(out_path, "wb") as f:
-            for chunk in stream.iter_bytes(chunk_size=65536):
-                f.write(chunk)
+            f.writelines(stream.iter_bytes(chunk_size=65536))
 
     return out_path
 
@@ -194,8 +190,7 @@ def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
                 out_path = output_dir / f"{stem}_{i}"
             out_path = out_path.with_suffix(ext)
             with open(out_path, "wb") as f:
-                for chunk in stream.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
+                f.writelines(stream.iter_bytes(chunk_size=65536))
         paths.append(out_path)
         log(f"  [{i+1}/{len(picker)}] {out_path.name}")
     return paths
@@ -205,8 +200,7 @@ def _service_for_url(url: str) -> str | None:
     """Map a URL to a cookies.json service key (reddit/instagram/twitter/youtube)."""
     from urllib.parse import urlparse
     host = urlparse(url).netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
+    host = host.removeprefix("www.")
     if "reddit.com" in host or host.endswith("redd.it"):
         return "reddit"
     if "instagram.com" in host:
@@ -504,7 +498,28 @@ def download_ytdlp(
     )
     if not files:
         raise RuntimeError("yt-dlp produced no output file")
+    _slim_info_json(files[0].with_suffix(".info.json"))
     return files[0]
+
+
+# yt-dlp's sidecar carries every automatic-caption track URL (150+ languages)
+# and every format record; that is ~10 MB per video and nothing downstream
+# reads it. Keep the descriptive fields only.
+_INFO_JSON_DROP = ("automatic_captions", "formats", "requested_formats", "thumbnails", "heatmap")
+
+
+def _slim_info_json(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text())
+        if not any(k in data for k in _INFO_JSON_DROP):
+            return
+        for key in _INFO_JSON_DROP:
+            data.pop(key, None)
+        path.write_text(json.dumps(data, ensure_ascii=False))
+    except (OSError, ValueError):
+        pass
 
 
 def download(

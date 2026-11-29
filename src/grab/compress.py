@@ -8,12 +8,11 @@ Outputs JSON to stdout with the compressed file path and metadata.
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 from grab import MediaInfo, log
-from grab.probe import probe
 from grab.presets import Preset, resolve_preset
+from grab.probe import probe
 from grab.util import human_size
 
 

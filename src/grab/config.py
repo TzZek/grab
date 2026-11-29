@@ -7,7 +7,6 @@ Run directly: python -m grab.config show
 
 from __future__ import annotations
 
-import os
 import sys
 import tomllib
 from pathlib import Path
@@ -35,8 +34,18 @@ DEFAULTS = {
     "obsidian_pdf_folder": "reference/documents",
     "obsidian_article_folder": "reference/articles",
     "obsidian_podcast_folder": "reference/podcasts",
+    # Vault note filenames: "<prefix> <title cut to note_title_max chars>".
+    "note_summary_prefix": "SUM",
+    "note_transcript_prefix": "TRAN",
+    "note_title_max": "60",
     "auto_tags": "true",
     "auto_tags_taxonomy": "",
+    "summarize_num_ctx": "32768",
+    "tags_backend": "llm",
+    "tags_api_base": "http://localhost:8009",
+    "tags_model": "kev-latest",
+    "tags_api_key": "",
+    "tags_threshold": "0.5",
     "archive_articles": "false",
     "pdf_articles": "false",
     "organize_by_type": "true",

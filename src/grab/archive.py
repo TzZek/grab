@@ -28,7 +28,7 @@ _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-_ARCHIVE_DOMAIN_RE = re.compile(r"https?://archive\.(ph|today|is|li|fo|md|vn)/", re.I)
+_ARCHIVE_DOMAIN_RE = re.compile(r"https?://archive\.(ph|today|is|li|fo|md|vn)/", re.IGNORECASE)
 
 
 def submit_to_archive(url: str, timeout: int = 90) -> str | None:
@@ -105,7 +105,7 @@ def _extract_archive_url(resp: httpx.Response) -> str | None:
     # 2. Refresh header. Format is '0;url=https://archive.ph/...'.
     # Use a regex so a query string with '=' in the target URL is preserved.
     refresh = resp.headers.get("refresh", "")
-    m = re.search(r"url=([^;]+)", refresh, re.I)
+    m = re.search(r"url=([^;]+)", refresh, re.IGNORECASE)
     if m:
         candidate = m.group(1).strip().strip('"\'')
         if _ARCHIVE_DOMAIN_RE.match(candidate):
@@ -117,7 +117,7 @@ def _extract_archive_url(resp: httpx.Response) -> str | None:
     # 3. Meta refresh tag inside the HTML body (sometimes used instead of header)
     m = re.search(
         r'<meta\s+http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*url=([^"\';\s]+)',
-        body, re.I,
+        body, re.IGNORECASE,
     )
     if m and _ARCHIVE_DOMAIN_RE.match(m.group(1)):
         vlog(f"archive url via meta refresh: {m.group(1)}")
@@ -133,7 +133,7 @@ def _extract_archive_url(resp: httpx.Response) -> str | None:
         return m.group(1)
 
     # 5. Any href pointing at archive.* in the body (e.g. share buttons)
-    for href in re.findall(r'href=["\'](https?://archive\.[^"\']+)["\']', body, re.I):
+    for href in re.findall(r'href=["\'](https?://archive\.[^"\']+)["\']', body, re.IGNORECASE):
         if _ARCHIVE_DOMAIN_RE.match(href) and "/submit" not in href and "/?" not in href:
             vlog(f"archive url via href: {href}")
             return href
@@ -142,7 +142,7 @@ def _extract_archive_url(resp: httpx.Response) -> str | None:
     # a capture URL (has a path segment beyond the domain).
     m = re.search(
         r"https?://archive\.(?:ph|today|is|li|fo|md|vn)/(?!submit\b)[A-Za-z0-9]+(?:/[^\s\"'<>]*)?",
-        body, re.I,
+        body, re.IGNORECASE,
     )
     if m:
         vlog(f"archive url via body scan: {m.group(0)}")

@@ -9,7 +9,7 @@ Run directly: grab pdf <url-or-file>
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -82,8 +82,7 @@ def download_pdf(url: str, output_dir: Path) -> Path:
 
         out_path = output_dir / filename
         with open(out_path, "wb") as f:
-            for chunk in stream.iter_bytes(chunk_size=65536):
-                f.write(chunk)
+            f.writelines(stream.iter_bytes(chunk_size=65536))
 
     # Validate the download is actually a PDF
     with open(out_path, "rb") as f:
@@ -96,15 +95,53 @@ def download_pdf(url: str, output_dir: Path) -> Path:
     return out_path
 
 
+def _clean_title(title: str | None) -> str:
+    """PDF metadata titles are often junk: empty, a filename, or a tool name."""
+    title = (title or "").strip()
+    if not title or title.lower().endswith((".pdf", ".tex", ".doc", ".docx", ".dvi")):
+        return ""
+    if title.lower() in ("untitled", "document", "microsoft word") or len(title) < 4:
+        return ""
+    return title
+
+
+def _title_from_layout(page) -> str:
+    """The title is almost always the largest text on page 1. Metadata
+    titles are often missing (arXiv) and the first text line is frequently
+    a license or header, so font size is the more reliable signal."""
+    try:
+        blocks = page.get_text("dict").get("blocks", [])
+    except Exception:
+        return ""
+    # Horizontal text only: arXiv's vertical "arXiv:1706.03762v7 [cs.CL]"
+    # stamp is the biggest font on the page and must not win.
+    spans = [sp for b in blocks for ln in b.get("lines", [])
+             if abs(ln.get("dir", (1, 0))[0]) > 0.9
+             for sp in ln.get("spans", [])
+             if sp.get("text", "").strip() and not sp["text"].strip().lower().startswith("arxiv:")]
+    if not spans:
+        return ""
+    biggest = max(sp["size"] for sp in spans)
+    title = " ".join(sp["text"].strip() for sp in spans if sp["size"] >= biggest - 0.5)
+    title = " ".join(title.split())
+    if 4 <= len(title) <= 160 and sum(ch.isalpha() for ch in title) > len(title) * 0.5:
+        return title
+    return ""
+
+
 def extract_text(pdf_path: Path) -> tuple[str, dict]:
     """Extract text and metadata from a PDF. Returns (text, metadata)."""
     try:
-        import fitz  # pymupdf
+        import pymupdf as fitz
     except ImportError:
-        raise RuntimeError("pymupdf not installed. Install: uv pip install pymupdf")
+        try:
+            import fitz
+        except ImportError:
+            raise RuntimeError("pymupdf not installed. Install: uv pip install pymupdf") from None
 
     doc = fitz.open(str(pdf_path))
     meta = doc.metadata or {}
+    layout_title = _title_from_layout(doc[0]) if doc.page_count else ""
 
     pages = []
     for i, page in enumerate(doc, 1):
@@ -125,7 +162,7 @@ def extract_text(pdf_path: Path) -> tuple[str, dict]:
         log("warning: very little text extracted — PDF may be scanned/image-only")
 
     metadata = {
-        "title": meta.get("title") or pdf_path.stem,
+        "title": _clean_title(meta.get("title")) or layout_title or pdf_path.stem,
         "author": meta.get("author") or "",
         "pages": total_pages,
         "subject": meta.get("subject") or "",

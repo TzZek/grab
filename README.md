@@ -14,11 +14,8 @@ uv pip install -e .
 ### Optional dependencies
 
 ```bash
-# Speech-to-text (local transcription)
-uv pip install -e ".[transcribe]"    # installs faster-whisper
-
-# LLM summarization (local via Ollama)
-uv pip install -e ".[summarize]"     # installs ollama python client
+# faster-whisper and the ollama client are core dependencies; the extras
+# below add the less common paths.
 
 # Instagram stories/highlights photo support
 uv pip install -e ".[stories]"       # installs gallery-dl
@@ -35,19 +32,50 @@ grab uses [Ollama](https://ollama.com) for local LLM summarization. Install Olla
 
 ```bash
 # Pick a model for your hardware:
-ollama pull llama3.2          # ~2GB  — lightweight, works anywhere (default fallback)
-ollama pull qwen3.5:9b       # ~7GB  — good balance for most machines
-ollama pull qwen3.5:35b      # ~24GB — MoE, only ~3B active, beats models 7x its size
-ollama pull qwen3.5:122b     # ~81GB — MoE, ~10B active, best quality (needs ~75GB RAM)
+ollama pull llama3.2          # ~2GB  - lightweight, works anywhere (default fallback)
+ollama pull qwen3.5:9b       # ~7GB  - good balance for most machines
+ollama pull qwen3.5:35b      # ~24GB - MoE, only ~3B active, fast
+ollama pull qwen3.8:27b      # ~18GB - dense, 262K context, best quality that fits a 24GB+ GPU
 ```
 
 Set your default model:
 
 ```bash
-grab config set summarize_model qwen3.5:9b    # or whichever you pulled
+grab config set summarize_model qwen3.8:27b    # or whichever you pulled
 ```
 
-**Why Qwen3.5?** The MoE variants (35B, 122B) activate only a fraction of their parameters per token, giving high quality at lower compute cost. The default prompt uses `/no_think` to disable chain-of-thought reasoning, which is unnecessary for summarization and would only slow things down. If no model is configured, grab falls back to `llama3.2`.
+Thinking mode is disabled through the Ollama API (`think=false`), so reasoning
+models do not burn minutes on chain-of-thought before writing the note. The
+context window is pinned with `summarize_num_ctx` (default 32768) and grows
+automatically when a transcript would not fit. If no model is configured, grab
+falls back to `llama3.2`.
+
+The summarizer also receives the source metadata (title, channel, upload date,
+description, chapters) from the yt-dlp sidecar, so names that Whisper misheard
+are spelled correctly in the note. Output that is empty, mostly special tokens,
+or implausibly short is rejected before anything is written to the vault.
+
+### Topic tags: LLM or decision model
+
+By default the summarizer appends a `Tags:` line that grab parses. With a
+taxonomy set, you can instead ask a decision model (Jev, or the open-weight
+Kev family) for a calibrated probability per tag. Decision models return typed
+answers rather than text, so there is nothing to parse and no invented tags.
+
+```bash
+# Run Kev-9B locally (Apache 2.0, ~20GB VRAM in bf16, CUDA/ROCm/MLX)
+git clone https://github.com/jaredpalmer/kev.git && cd kev
+uv sync --extra serve
+python -m kev.serve --run jaredpalmer/kev-9b --port 8009
+
+grab config set auto_tags_taxonomy "security, ai, devops, cloud, privacy"
+grab config set tags_backend decision          # llm (default) or decision
+grab config set tags_api_base http://localhost:8009
+grab config set tags_threshold 0.5             # min probability for a tag
+```
+
+If the decision endpoint is down, grab logs a warning and the note is written
+without tags rather than failing.
 
 **Other LLM backends** — if you don't want to run models locally:
 
@@ -73,34 +101,67 @@ grab config set summarize_api_base http://localhost:8080/v1
 Transcription tries free subtitle extraction via yt-dlp first. If no subtitles exist, it falls back to a local whisper model.
 
 ```bash
-# Install faster-whisper (default backend)
-uv pip install faster-whisper
-
 # Set whisper model size (trades speed for accuracy)
-grab config set transcribe_model base      # fast, good enough for clear audio
-grab config set transcribe_model small     # better accuracy
-grab config set transcribe_model medium    # good balance
-grab config set transcribe_model large-v3  # best accuracy, slower
+grab config set transcribe_model base            # fast, good enough for clear audio
+grab config set transcribe_model small           # better accuracy
+grab config set transcribe_model large-v3-turbo  # near large-v3 accuracy, 6x faster
+grab config set transcribe_model large-v3        # best accuracy, slowest
 ```
+
+Whatever the backend, the video title, channel and tags from the yt-dlp
+sidecar are passed to Whisper as the initial prompt, which markedly improves
+spelling of names and jargon.
 
 **Transcription backends:**
 
 | Backend | Install | Notes |
 |---|---|---|
-| `ytdlp-subs` | (included) | Extracts existing YouTube subtitles — free, fast, tried first |
-| `faster-whisper` | `pip install faster-whisper` | Default model backend, fast on CPU |
-| `whisper` | `pip install openai-whisper` | Original OpenAI whisper |
-| `whisper.cpp` | binary install | Via subprocess, set `WHISPER_CPP_BIN` env var |
+| `ytdlp-subs` | (included) | Extracts existing YouTube subtitles - free, fast, tried first |
+| `faster-whisper` | (included) | Default. CPU int8; the PyPI build has no AMD GPU support |
+| `whisper.cpp` | build from source | GPU via Vulkan/ROCm/Metal, best choice on AMD and Intel |
+| `whisper` | `pip install openai-whisper` | Original OpenAI whisper (CUDA) |
 | `mlx-whisper` | `pip install mlx-whisper` | Apple Silicon optimized |
 
-To change the backend:
+**whisper.cpp on an AMD GPU** (Vulkan works on any 1.3-capable driver; no ROCm needed):
 
 ```bash
-grab config set transcribe_backend faster-whisper   # default
-grab config set transcribe_backend whisper          # original openai-whisper
+git clone https://github.com/ggml-org/whisper.cpp ~/.local/src/whisper.cpp
+cd ~/.local/src/whisper.cpp
+cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --config Release
+ln -s $PWD/build/bin/whisper-cli ~/.local/bin/whisper-cli
+
+mkdir -p ~/.local/share/whisper.cpp
+curl -L -o ~/.local/share/whisper.cpp/ggml-large-v3-turbo.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+
+grab config set transcribe_backend whisper.cpp
+grab config set transcribe_model large-v3-turbo
 ```
 
+grab looks for `whisper-cli` on PATH (override with `WHISPER_CPP_BIN`) and for
+models in `~/.local/share/whisper.cpp/ggml-<model>.bin` (override with
+`WHISPER_CPP_MODEL`). Audio is converted to 16 kHz WAV with ffmpeg first, so
+any container works.
+
 ## Usage
+
+### Interactive UI
+
+Run `grab` with no arguments (or `grab ui [url]`) to get a form instead of
+flags. It reads a URL from the clipboard, detects the content type, and shows
+only the options that apply: size target and quality for videos, GIF
+settings, image format, archive/PDF for articles, and
+transcribe/summarize/Obsidian for anything with speech. Saved profiles appear
+as a dropdown.
+
+The equivalent command line is rendered live above the buttons, so the flags
+are always visible. `ctrl+r` (or Enter in the URL field) runs it with output
+streaming in the log pane, `ctrl+y` copies the command to the clipboard for
+use in a shell or script, `ctrl+x` cancels a running job, `ctrl+q` quits.
+
+The UI only ever launches `grab <url> <flags>`; everything below still works
+exactly the same from the command line, and `grab --help` is unchanged.
 
 ### Download & compress
 
@@ -266,14 +327,25 @@ grab "https://youtube.com/watch?v=xyz" --vault
 
 Each `--vault` run creates two notes in your vault:
 
-1. **Summary note** — structured summary with YAML frontmatter, info callout, and a `[[backlink]]` to the transcript
-2. **Transcript note** — full transcript text, tagged `transcript`, backlinked from the summary
+1. **Summary note** (`SUM <title>.md`): structured summary with YAML frontmatter, info callout, and a `[[backlink]]` to the transcript
+2. **Transcript note** (`TRAN <title>.md`): full transcript text, tagged `transcript`, backlinked from the summary
+
+The filename prefix makes the pair easy to tell apart in a long file list, and the
+title part is cut at a word boundary (60 chars by default) so names stay short.
+For titles like `Talk Name | DEF CON 34 | Workshop` only the first segment is kept.
+Configurable:
+
+```toml
+note_summary_prefix = "SUM"
+note_transcript_prefix = "TRAN"
+note_title_max = "60"
+```
 
 Notes include:
 - **YAML frontmatter**: tags (auto-generated from category + channel), title, author, source URL, date, duration
 - **Info callout**: channel, URL, duration at a glance
 - **Structured summary**: TL;DR → Key Ideas → Details → Resources
-- **Transcript backlink**: `[[Video Title — Transcript]]` so you can always reference the source
+- **Transcript backlink**: `[[TRAN Video Title]]` so you can always reference the source
 - **Clickable terminal link**: click the note title in your terminal to open it in Obsidian
 
 Example summary note:
@@ -299,7 +371,7 @@ duration: "18m40s"
 > **URL:** https://www.youtube.com/watch?v=aircAruvnKk
 > **Duration:** 18m40s
 
-**Full transcript:** [[But what is a neural network  Deep learning chapter 1 — Transcript]]
+**Full transcript:** [[TRAN But what is a neural network Deep learning chapter 1]]
 
 **TL;DR** Neural networks recognize patterns by passing data through
 layers of neurons with adjustable weights and biases...
@@ -314,7 +386,7 @@ layers of neurons with adjustable weights and biases...
 - ...
 ```
 
-The companion transcript note (`Video Title — Transcript.md`) contains the full text with its own frontmatter:
+The companion transcript note (`TRAN Video Title.md`) contains the full text with its own frontmatter:
 
 ```markdown
 ---
@@ -326,7 +398,7 @@ author: "3Blue1Brown"
 source: "https://www.youtube.com/watch?v=aircAruvnKk"
 ---
 
-# Transcript — But what is a neural network? | Deep learning chapter 1
+# Transcript: But what is a neural network? | Deep learning chapter 1
 
 This is a 3. It's sloppily written and rendered at an extremely low
 resolution of 28x28 pixels, but your brain has no trouble recognizing
@@ -375,8 +447,8 @@ Set `organize_by_type = false` to keep everything flat. Passing `-d/--dir` on a 
 ### Transcription settings
 
 ```bash
-grab config set transcribe_backend faster-whisper    # STT backend
-grab config set transcribe_model base                # whisper model (base/small/medium/large-v3)
+grab config set transcribe_backend faster-whisper    # STT backend (faster-whisper/whisper.cpp/whisper/mlx-whisper)
+grab config set transcribe_model base                # whisper model (base/small/medium/large-v3-turbo/large-v3)
 grab config set transcribe_language ""               # auto-detect, or set "en", "ja", etc.
 ```
 
@@ -384,10 +456,23 @@ grab config set transcribe_language ""               # auto-detect, or set "en",
 
 ```bash
 grab config set summarize_backend ollama             # LLM backend
-grab config set summarize_model qwen3.5:9b           # Ollama model name
-grab config set summarize_prompt ""                  # custom prompt (use {text} placeholder)
+grab config set summarize_model qwen3.8:27b          # Ollama model name
+grab config set summarize_prompt ""                  # custom prompt ({text} required, {context} optional)
+grab config set summarize_num_ctx 32768              # Ollama context window; grows if the input needs more
 grab config set summarize_api_base http://localhost:8080/v1  # for openai-compatible
 grab config set summarize_api_key ""                 # for openai-compatible
+```
+
+### Tagging settings
+
+```bash
+grab config set auto_tags true                       # ask for topic tags
+grab config set auto_tags_taxonomy "security, ai"    # restrict tags to this list
+grab config set tags_backend llm                     # llm (Tags: line) or decision (Jev/Kev API)
+grab config set tags_api_base http://localhost:8009  # decision model endpoint
+grab config set tags_model kev-latest                # decision model name
+grab config set tags_api_key ""                      # bearer token (Jev cloud)
+grab config set tags_threshold 0.5                   # min per-tag probability
 ```
 
 ### Obsidian settings

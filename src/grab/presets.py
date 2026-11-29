@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-import sys
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 
 MB = 1_048_576
 

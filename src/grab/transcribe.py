@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from grab import log
@@ -60,6 +60,22 @@ def _write_srt(segments: list, output_path: Path) -> None:
     output_path.write_text("\n".join(lines))
 
 
+# Whisper decodes in 30 s windows; a stretch longer than that with no text
+# almost always means a window was dropped (hallucination suppression),
+# not that the speaker paused.
+_GAP_WARN_SECONDS = 25
+
+
+def _warn_on_gaps(segments: list[dict]) -> None:
+    gaps = [(prev["end"], nxt["start"] - prev["end"]) for prev, nxt in zip(segments, segments[1:])
+            if nxt["start"] - prev["end"] > _GAP_WARN_SECONDS]
+    if gaps:
+        lost = sum(g for _, g in gaps)
+        where = ", ".join(f"{int(at // 60)}:{int(at % 60):02d}" for at, _ in gaps[:5])
+        log(f"warning: {len(gaps)} silent stretch(es) over {_GAP_WARN_SECONDS}s ({lost:.0f}s total) at {where}; "
+            "the transcript may be missing speech")
+
+
 def _save_transcript(segments: list, lang: str | None, source: str,
                      input_path: Path, output_dir: Path) -> TranscriptInfo:
     """Common post-processing: write SRT + JSON, return TranscriptInfo."""
@@ -73,6 +89,7 @@ def _save_transcript(segments: list, lang: str | None, source: str,
         for s in segments
     ]
     text = " ".join(s["text"] for s in seg_dicts)
+    _warn_on_gaps(seg_dicts)
 
     json_path = output_dir / (input_path.stem + ".transcript.json")
     json_path.write_text(json.dumps({"text": text, "language": lang, "segments": seg_dicts}, indent=2))
@@ -134,14 +151,20 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
 # Backend: faster-whisper
 # ---------------------------------------------------------------------------
 
-def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, language: str) -> TranscriptInfo:
+def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, language: str,
+                               initial_prompt: str = "") -> TranscriptInfo:
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         raise RuntimeError("faster-whisper not installed. Install: pip install faster-whisper")
     log(f"transcribing with faster-whisper (model={model})...")
     wmodel = WhisperModel(model, compute_type="int8")
-    segments_iter, info = wmodel.transcribe(str(input_path), **({"language": language} if language else {}))
+    kwargs = {}
+    if language:
+        kwargs["language"] = language
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    segments_iter, info = wmodel.transcribe(str(input_path), **kwargs)
     return _save_transcript(list(segments_iter), info.language, "faster-whisper", input_path, output_dir)
 
 
@@ -149,14 +172,20 @@ def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, l
 # Backend: whisper (openai-whisper)
 # ---------------------------------------------------------------------------
 
-def _transcribe_whisper(input_path: Path, output_dir: Path, model: str, language: str) -> TranscriptInfo:
+def _transcribe_whisper(input_path: Path, output_dir: Path, model: str, language: str,
+                        initial_prompt: str = "") -> TranscriptInfo:
     try:
         import whisper
     except ImportError:
         raise RuntimeError("openai-whisper not installed. Install: pip install openai-whisper")
     log(f"transcribing with whisper (model={model})...")
     wmodel = whisper.load_model(model)
-    result = wmodel.transcribe(str(input_path), **({"language": language} if language else {}))
+    kwargs = {}
+    if language:
+        kwargs["language"] = language
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    result = wmodel.transcribe(str(input_path), **kwargs)
     return _save_transcript(result.get("segments", []), result.get("language"), "whisper", input_path, output_dir)
 
 
@@ -164,38 +193,87 @@ def _transcribe_whisper(input_path: Path, output_dir: Path, model: str, language
 # Backend: whisper.cpp
 # ---------------------------------------------------------------------------
 
-def _transcribe_whisper_cpp(input_path: Path, output_dir: Path, model: str, language: str) -> TranscriptInfo:
-    whisper_bin = os.environ.get("WHISPER_CPP_BIN", "whisper-cpp")
-    model_path = os.environ.get("WHISPER_CPP_MODEL",
-                                str(Path.home() / ".local/share/whisper.cpp" / f"ggml-{model}.bin"))
-    srt_out = output_dir / (input_path.stem + ".srt")
-    cmd = [whisper_bin, "-m", model_path, "-osrt", "-of", str(srt_out.with_suffix(""))]
-    if language:
-        cmd += ["-l", language]
-    cmd += ["-f", str(input_path)]
+def _find_whisper_cpp_bin() -> str:
+    override = os.environ.get("WHISPER_CPP_BIN")
+    if override:
+        return override
+    import shutil
+    for name in ("whisper-cli", "whisper-cpp", "whisper"):
+        if shutil.which(name):
+            return name
+    raise RuntimeError(
+        "whisper.cpp not found. Build it (cmake -B build -DGGML_VULKAN=ON && cmake --build build) "
+        "and put whisper-cli on PATH, or set WHISPER_CPP_BIN"
+    )
 
+
+def _transcribe_whisper_cpp(input_path: Path, output_dir: Path, model: str, language: str,
+                            initial_prompt: str = "") -> TranscriptInfo:
+    whisper_bin = _find_whisper_cpp_bin()
+    model_path = Path(os.environ.get("WHISPER_CPP_MODEL",
+                                     str(Path.home() / ".local/share/whisper.cpp" / f"ggml-{model}.bin")))
+    if not model_path.exists():
+        raise RuntimeError(
+            f"whisper.cpp model not found: {model_path}\n"
+            f"Download: curl -L -o {model_path} "
+            f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{model}.bin"
+        )
+
+    import tempfile
     log(f"transcribing with whisper.cpp (model={model})...")
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"whisper.cpp failed:\n{result.stderr}")
-    if not srt_out.exists():
-        srt_out = srt_out.with_suffix(".srt")
-    text = parse_srt(srt_out.read_text()) if srt_out.exists() else ""
-    return TranscriptInfo(text=text, source="whisper.cpp", language=language or None, srt_path=str(srt_out))
+    with tempfile.TemporaryDirectory(prefix="grab_wcpp_") as tmp:
+        tmp_dir = Path(tmp)
+        # whisper.cpp only decodes 16 kHz mono PCM on its own; let ffmpeg
+        # handle whatever container/codec the download came in.
+        wav = tmp_dir / "audio.wav"
+        conv = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(input_path),
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
+            capture_output=True, text=True,
+        )
+        if conv.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed to extract audio:\n{conv.stderr}")
+
+        out_base = tmp_dir / "out"
+        cmd = [whisper_bin, "-m", str(model_path), "-f", str(wav), "-oj", "-of", str(out_base),
+               "-l", language or "auto", "-np"]
+        if initial_prompt:
+            cmd += ["--prompt", initial_prompt]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"whisper.cpp failed:\n{result.stderr or result.stdout}")
+
+        json_out = out_base.with_suffix(".json")
+        if not json_out.exists():
+            raise RuntimeError("whisper.cpp produced no output")
+        data = json.loads(json_out.read_text())
+
+    segments = [
+        {"start": seg["offsets"]["from"] / 1000.0, "end": seg["offsets"]["to"] / 1000.0,
+         "text": seg["text"]}
+        for seg in data.get("transcription", [])
+    ]
+    lang = (data.get("result") or {}).get("language") or language or None
+    return _save_transcript(segments, lang, "whisper.cpp", input_path, output_dir)
 
 
 # ---------------------------------------------------------------------------
 # Backend: mlx-whisper
 # ---------------------------------------------------------------------------
 
-def _transcribe_mlx_whisper(input_path: Path, output_dir: Path, model: str, language: str) -> TranscriptInfo:
+def _transcribe_mlx_whisper(input_path: Path, output_dir: Path, model: str, language: str,
+                            initial_prompt: str = "") -> TranscriptInfo:
     try:
         import mlx_whisper
     except ImportError:
         raise RuntimeError("mlx-whisper not installed. Install: pip install mlx-whisper")
     log(f"transcribing with mlx-whisper (model={model})...")
-    result = mlx_whisper.transcribe(str(input_path), path_or_hf_repo=model,
-                                    **({"language": language} if language else {}))
+    kwargs = {}
+    if language:
+        kwargs["language"] = language
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    result = mlx_whisper.transcribe(str(input_path), path_or_hf_repo=model, **kwargs)
     return _save_transcript(result.get("segments", []), result.get("language"), "mlx-whisper", input_path, output_dir)
 
 
@@ -212,10 +290,43 @@ BACKENDS = {
 }
 
 
+# Keep the prompt to a sentence or two of prose. Whisper treats it as
+# preceding speech, and a long comma-separated list (the uploader's tag
+# cloud, say) makes large-v3-turbo blank out whole 30 s windows: on a
+# 44-minute talk a 400-char prompt with tags lost five windows, while
+# channel + title alone lost none.
+_INITIAL_PROMPT_MAX_CHARS = 160
+
+
+def metadata_prompt(meta: dict | None) -> str:
+    """Build a Whisper initial prompt from sidecar metadata.
+
+    Whisper treats the prompt as preceding transcript, so proper nouns in it
+    (channel, speaker, product names) are far more likely to be spelled
+    correctly in the output.
+    """
+    if not meta:
+        return ""
+    parts = []
+    author = meta.get("channel") or meta.get("uploader") or meta.get("author") or meta.get("show")
+    if author:
+        parts.append(str(author))
+    title = meta.get("title")
+    if title:
+        parts.append(str(title))
+    prompt = ". ".join(p.rstrip(".") for p in parts if p)
+    if prompt:
+        prompt += "."
+    if len(prompt) > _INITIAL_PROMPT_MAX_CHARS:
+        prompt = prompt[:_INITIAL_PROMPT_MAX_CHARS].rsplit(" ", 1)[0]
+    return prompt
+
+
 def transcribe(
     input_path: str | Path, backend: str = "faster-whisper", model: str = "base",
     language: str = "", output_dir: str | Path | None = None,
     url: str | None = None, try_subs_first: bool = True,
+    initial_prompt: str = "",
 ) -> TranscriptInfo:
     """Transcribe audio/video to text."""
     input_path = Path(input_path)
@@ -239,7 +350,7 @@ def transcribe(
     if backend not in BACKENDS:
         raise ValueError(f"Unknown backend: {backend}. Available: {', '.join(BACKENDS.keys())}")
 
-    result = BACKENDS[backend](input_path, output_dir, model, language)
+    result = BACKENDS[backend](input_path, output_dir, model, language, initial_prompt)
     log(f"transcribed with {backend}: {len(result.text)} chars")
     return result
 
@@ -250,6 +361,7 @@ def transcribe(
 
 def main() -> None:
     import argparse
+
     from grab.config import load as load_config
     config = load_config()
     parser = argparse.ArgumentParser(prog="grab-transcribe", description="Transcribe audio/video to text")
@@ -262,10 +374,12 @@ def main() -> None:
     parser.add_argument("--no-subs", action="store_true", help="Skip subtitle extraction attempt")
     args = parser.parse_args()
 
+    from grab.obsidian import load_video_metadata
     result = transcribe(
         input_path=args.input, backend=args.backend, model=args.model,
         language=args.language, output_dir=args.output_dir, url=args.url,
         try_subs_first=not args.no_subs,
+        initial_prompt=metadata_prompt(load_video_metadata(Path(args.input))),
     )
     print(result.to_json())
 

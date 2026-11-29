@@ -12,7 +12,6 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-
 SOURCE_PATTERNS = {
     "youtube": (r"(youtube\.com|youtu\.be)", "yt"),
     "instagram": (r"instagram\.com", "ig"),

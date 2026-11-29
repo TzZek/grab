@@ -61,12 +61,57 @@ def _build_tags(meta: dict, content_type: str = "video-note",
     return tags
 
 
+# Note filename prefixes. A short marker at the front of the name tells the
+# two notes apart in the vault's file list and sidebar search, where a long
+# title with " - Transcript" at the end wraps or gets cut off and the pair
+# becomes hard to tell apart once there are dozens of them.
+DEFAULT_SUMMARY_PREFIX = "SUM"
+DEFAULT_TRANSCRIPT_PREFIX = "TRAN"
+DEFAULT_TITLE_MAX = 60
+
+
+def short_title(title: str, max_len: int = DEFAULT_TITLE_MAX) -> str:
+    """Shorten a title for use in a note filename.
+
+    Titles like "Talk Name | DEF CON 34 | Workshop" keep only the first
+    segment when it is substantial on its own, since the rest is usually the
+    event or channel. Whitespace left behind by stripped separators is
+    collapsed, then the name is cut at a word boundary so it never ends
+    mid-word.
+    """
+    first = re.split(r"\s+[|\u2022]\s+", title, maxsplit=1)[0]
+    if len(first.strip()) >= 15:
+        title = first
+    name = sanitize_filename(title, max_len=10_000)
+    name = re.sub(r"\s+", " ", name).strip(" -")
+    if len(name) > max_len:
+        cut = name[:max_len]
+        if " " in cut:
+            cut = cut[:cut.rfind(" ")]
+        name = cut.rstrip(" -:,;")
+        # A cut that lands after a connective ("... Pipelines From") reads
+        # worse than one word shorter.
+        stop = r"(?:a|an|the|of|to|for|from|and|or|in|on|with|at|by|vs|is|are|your|my|our|their|this|that|how|why|what)"
+        while (m := re.search(rf"\s+{stop}$", name, flags=re.IGNORECASE)) and len(name) > 20:
+            name = name[:m.start()]
+    return name or "untitled"
+
+
+def note_name(title: str, prefix: str, max_len: int = DEFAULT_TITLE_MAX) -> str:
+    """Build a note stem like 'SUM Short Title'."""
+    prefix = (prefix or "").strip()
+    stem = short_title(title, max_len)
+    return f"{prefix} {stem}" if prefix else stem
+
+
 def _resolve_meta(media_path: Path | None, meta: dict | None) -> tuple[dict, str]:
-    """Resolve metadata and generate a safe title stem."""
-    if meta is None:
-        meta = load_video_metadata(media_path) if media_path else {}
+    """Resolve metadata and return it with the raw (unshortened) title."""
+    # Sidecar first, caller-supplied keys on top: a caller that only knows
+    # the source URL must not hide the title/channel/date yt-dlp wrote.
+    sidecar = load_video_metadata(media_path) if media_path else {}
+    meta = {**sidecar, **(meta or {})}
     title = meta.get("title") or (media_path.stem if media_path else "Untitled")
-    return meta, sanitize_filename(title, max_len=120)
+    return meta, title
 
 
 def write_transcript(
@@ -75,11 +120,11 @@ def write_transcript(
     folder: str,
     media_path: Path | None = None,
     meta: dict | None = None,
+    prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
+    title_max: int = DEFAULT_TITLE_MAX,
 ) -> Path:
     """Write the full transcript as a vault note. Returns the note path."""
-    meta, safe_title = _resolve_meta(media_path, meta)
-
-    title = meta.get("title") or safe_title
+    meta, title = _resolve_meta(media_path, meta)
     url = meta.get("webpage_url") or meta.get("original_url") or ""
     author = meta.get("channel") or meta.get("uploader") or ""
 
@@ -92,11 +137,11 @@ author: "{author}"
 source: "{url}"
 ---"""
 
-    content = f"{frontmatter}\n\n# Transcript — {title}\n\n{transcript}\n"
+    content = f"{frontmatter}\n\n# Transcript: {title}\n\n{transcript}\n"
 
     dest_dir = vault_path / folder
     dest_dir.mkdir(parents=True, exist_ok=True)
-    note_path = dest_dir / f"{safe_title} — Transcript.md"
+    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
     note_path.write_text(content)
     return note_path
 
@@ -110,17 +155,20 @@ def write_note(
     transcript: str | None = None,
     content_type: str = "video-note",
     auto_tags: list[str] | None = None,
+    prefix: str = DEFAULT_SUMMARY_PREFIX,
+    transcript_prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
+    title_max: int = DEFAULT_TITLE_MAX,
 ) -> Path:
     """Write a summary as an Obsidian note with YAML frontmatter.
 
     If transcript is provided, also writes a companion transcript note
     and adds a [[backlink]] to it from the summary.
-    content_type: "video-note" or "pdf-note" — controls tags, frontmatter, callout.
+    content_type: "video-note" or "pdf-note", controls tags, frontmatter, callout.
     auto_tags: topic tags from LLM summarization to merge into frontmatter.
+    prefix / transcript_prefix: short markers at the front of each filename.
+    title_max: cap on the title part of the filename.
     """
-    meta, safe_title = _resolve_meta(media_path, meta)
-
-    title = meta.get("title") or safe_title
+    meta, title = _resolve_meta(media_path, meta)
     author = meta.get("channel") or meta.get("uploader") or meta.get("author") or ""
     url = meta.get("webpage_url") or meta.get("original_url") or meta.get("source") or ""
     tags = _build_tags(meta, content_type, auto_tags=auto_tags)
@@ -173,7 +221,8 @@ def write_note(
     # Write transcript companion note if provided
     transcript_link = ""
     if transcript:
-        t_path = write_transcript(transcript, vault_path, folder, media_path, meta)
+        t_path = write_transcript(transcript, vault_path, folder, media_path, meta,
+                                  prefix=transcript_prefix, title_max=title_max)
         transcript_link = f"\n**Full transcript:** [[{t_path.stem}]]\n"
 
     # Build info callout
@@ -230,7 +279,7 @@ def write_note(
 
     dest_dir = vault_path / folder
     dest_dir.mkdir(parents=True, exist_ok=True)
-    note_path = dest_dir / f"{safe_title}.md"
+    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
     note_path.write_text(note_content)
     return note_path
 

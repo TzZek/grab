@@ -16,14 +16,13 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, asdict, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from grab import log, vlog, dim
+from grab import dim, log, vlog
 from grab.util import add_folder_paths, parse_srt
 
-DEFAULT_PROMPT = """/no_think
-You are summarizing a video transcript into a thorough reference note.
+DEFAULT_PROMPT = """You are summarizing a video transcript into a thorough reference note.
 
 Rules:
 - Start with a 1-2 sentence TL;DR
@@ -34,13 +33,12 @@ Rules:
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms
-- Aim for ~400-800 words. Cover all key points without padding or redundancy.
+- {length_hint}
 
-Transcript:
+{context}Transcript:
 {text}"""
 
-DEFAULT_PDF_PROMPT = """/no_think
-You are summarizing a document into a detailed reference note.
+DEFAULT_PDF_PROMPT = """You are summarizing a document into a detailed reference note.
 
 Rules:
 - Start with a 1-2 sentence TL;DR
@@ -54,13 +52,12 @@ Rules:
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms
-- Be comprehensive. A 10-page document should be ~600-1200 words. Do not omit key details.
+- {length_hint}
 
-Document text:
+{context}Document text:
 {text}"""
 
-DEFAULT_ARTICLE_PROMPT = """/no_think
-You are summarizing a web article into a detailed reference note.
+DEFAULT_ARTICLE_PROMPT = """You are summarizing a web article into a detailed reference note.
 
 Rules:
 - Start with a 1-2 sentence TL;DR
@@ -73,13 +70,12 @@ Rules:
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms
-- Aim for ~400-800 words. Cover all key points without padding or redundancy.
+- {length_hint}
 
-Article text:
+{context}Article text:
 {text}"""
 
-DEFAULT_PODCAST_PROMPT = """/no_think
-You are summarizing a podcast episode transcript into a detailed reference note.
+DEFAULT_PODCAST_PROMPT = """You are summarizing a podcast episode transcript into a detailed reference note.
 
 Rules:
 - Start with a 1-2 sentence TL;DR of the episode
@@ -92,9 +88,9 @@ Rules:
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms
-- Aim for ~400-800 words. Cover all key points without padding or redundancy.
+- {length_hint}
 
-Transcript:
+{context}Transcript:
 {text}"""
 
 _PROMPTS = {
@@ -108,6 +104,133 @@ _PROMPTS = {
 def get_default_prompt(content_type: str = "video") -> str:
     """Return the default summarization prompt for a content type."""
     return _PROMPTS.get(content_type, DEFAULT_PROMPT)
+
+
+# Ollama sizes the KV cache from num_ctx, not from the prompt, and silently
+# truncates anything past it. 32k covers a ~2.5 hour transcript; longer
+# inputs bump it in _fit_num_ctx.
+DEFAULT_NUM_CTX = 32768
+MAX_NUM_CTX = 131072
+_CHARS_PER_TOKEN = 3.5
+_DESCRIPTION_MAX_CHARS = 1500
+
+
+def _estimate_tokens(text: str) -> int:
+    return int(len(text) / _CHARS_PER_TOKEN)
+
+
+def _fit_num_ctx(prompt: str, num_ctx: int) -> int:
+    """Grow num_ctx so the prompt plus a generous answer budget fits."""
+    needed = _estimate_tokens(prompt) + 4096
+    while num_ctx < needed and num_ctx < MAX_NUM_CTX:
+        num_ctx *= 2
+    if needed > num_ctx:
+        log(f"warning: input (~{needed} tokens) exceeds num_ctx={num_ctx}; the model will truncate")
+    return min(num_ctx, MAX_NUM_CTX)
+
+
+def format_context(meta: dict | None) -> str:
+    """Render source metadata as a block the LLM can use for names and spellings.
+
+    Whisper mangles proper nouns (channel names, speakers, products) and the
+    model has no way to recover them from the transcript alone. The sidecar
+    metadata usually has the correct spellings.
+    """
+    if not meta:
+        return ""
+    lines = []
+    title = meta.get("title")
+    if title:
+        lines.append(f"Title: {title}")
+    author = meta.get("channel") or meta.get("uploader") or meta.get("author") or meta.get("show")
+    if author:
+        lines.append(f"Author/Channel: {author}")
+    date = meta.get("upload_date") or meta.get("date")
+    if date:
+        date = str(date)
+        if len(date) == 8 and date.isdigit():
+            date = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+        lines.append(f"Published: {date}")
+    site = meta.get("sitename") or meta.get("extractor_key")
+    if site:
+        lines.append(f"Site: {site}")
+    desc = (meta.get("description") or "").strip()
+    if desc:
+        if len(desc) > _DESCRIPTION_MAX_CHARS:
+            desc = desc[:_DESCRIPTION_MAX_CHARS].rsplit(" ", 1)[0] + " [...]"
+        lines.append(f"Description:\n{desc}")
+    tags = meta.get("tags")
+    if isinstance(tags, list) and tags:
+        lines.append("Source topics: " + ", ".join(str(t) for t in tags[:15]))
+    chapters = meta.get("chapters")
+    if isinstance(chapters, list) and chapters:
+        from grab.util import format_duration
+        chapter_lines = [f"  {format_duration(c.get('start_time'))} {c.get('title', '')}".rstrip()
+                         for c in chapters[:40]]
+        lines.append("Chapters:\n" + "\n".join(chapter_lines))
+    if not lines:
+        return ""
+    return ("Source metadata (authoritative for names, spellings, and dates; "
+            "the transcript below is machine-generated and may misspell them):\n"
+            + "\n".join(lines) + "\n\n")
+
+
+def length_hint(input_chars: int) -> str:
+    """Size the requested summary to the source.
+
+    A fixed 400-800 word target makes the model pad a three-paragraph
+    article into fluff (or invent content it never saw). Roughly: a third
+    of short sources, tapering to a tenth of long ones, capped at 1200.
+    """
+    words_in = max(1, input_chars // 6)
+    if words_in < 300:
+        lo, hi = 60, 150
+    elif words_in < 1500:
+        lo, hi = words_in // 4, words_in // 2
+    elif words_in < 6000:
+        lo, hi = 400, 800
+    else:
+        lo, hi = 700, 1200
+    return (f"Aim for about {lo}-{hi} words. Cover every significant point without padding, "
+            f"and never invent details that are not in the source; if the source is thin, keep the summary short.")
+
+
+def render_prompt(template: str, text: str, context: str = "") -> str:
+    """Fill a prompt template. Uses replace, not str.format, so braces in
+    the transcript or in a user-supplied template cannot break rendering."""
+    if "{context}" in template:
+        template = template.replace("{context}", context)
+    elif context:
+        template = context + template
+    template = template.replace("{length_hint}", length_hint(len(text)))
+    return template.replace("{text}", text)
+
+
+class SummaryError(RuntimeError):
+    """Raised when the model output is not a usable summary."""
+
+
+_JUNK_TOKEN_RE = re.compile(r"<unused\d+>|<\|[a-z_]+\|>|\ufffd")
+
+
+def validate_summary(summary: str, input_chars: int) -> None:
+    """Reject degenerate output before it reaches disk or the vault.
+
+    A broken runtime (e.g. an Ollama server/client version mismatch) can
+    make a model emit nothing but filler tokens; without this gate that
+    garbage gets written into the Obsidian note as if it were a summary.
+    """
+    stripped = summary.strip()
+    if not stripped:
+        raise SummaryError("model returned an empty summary")
+    junk = len(_JUNK_TOKEN_RE.findall(stripped))
+    if junk and junk * 10 >= len(stripped.split()):
+        raise SummaryError(f"model output is mostly filler/special tokens ({junk} found)")
+    if input_chars > 2000 and len(stripped) < 200:
+        raise SummaryError(f"summary is implausibly short ({len(stripped)} chars for {input_chars} chars of input)")
+    words = stripped.split()
+    if len(words) >= 50 and len(set(w.lower() for w in words)) < len(words) * 0.15:
+        raise SummaryError("summary is degenerate (a few tokens repeated)")
 
 
 _BANNED_TAGS = {
@@ -264,7 +387,7 @@ class _StreamProgress:
 # Backends
 # ---------------------------------------------------------------------------
 
-def _summarize_ollama(text: str, model: str, prompt: str, **_) -> str:
+def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, **_) -> str:
     try:
         import ollama
     except ImportError:
@@ -277,8 +400,10 @@ def _summarize_ollama(text: str, model: str, prompt: str, **_) -> str:
     try:
         stream = ollama.chat(
             model=model,
-            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            messages=[{"role": "user", "content": prompt}],
             stream=True,
+            think=False,
+            options={"num_ctx": num_ctx},
         )
         for chunk in stream:
             content = chunk.get("message", {}).get("content", "")
@@ -290,7 +415,7 @@ def _summarize_ollama(text: str, model: str, prompt: str, **_) -> str:
     return "".join(parts)
 
 
-def _summarize_anthropic(text: str, model: str, prompt: str, **_) -> str:
+def _summarize_anthropic(prompt: str, model: str, **_) -> str:
     try:
         import anthropic
     except ImportError:
@@ -304,7 +429,7 @@ def _summarize_anthropic(text: str, model: str, prompt: str, **_) -> str:
     try:
         with client.messages.stream(
             model=model, max_tokens=4096,
-            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            messages=[{"role": "user", "content": prompt}],
         ) as stream:
             for delta in stream.text_stream:
                 if delta:
@@ -315,7 +440,7 @@ def _summarize_anthropic(text: str, model: str, prompt: str, **_) -> str:
     return "".join(parts)
 
 
-def _summarize_openai(text: str, model: str, prompt: str, **_) -> str:
+def _summarize_openai(prompt: str, model: str, **_) -> str:
     try:
         import openai
     except ImportError:
@@ -329,7 +454,7 @@ def _summarize_openai(text: str, model: str, prompt: str, **_) -> str:
     try:
         stream = client.chat.completions.create(
             model=model,
-            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            messages=[{"role": "user", "content": prompt}],
             stream=True,
         )
         for chunk in stream:
@@ -342,7 +467,7 @@ def _summarize_openai(text: str, model: str, prompt: str, **_) -> str:
     return "".join(parts)
 
 
-def _summarize_openai_compatible(text: str, model: str, prompt: str, api_base: str = "", api_key: str = "", **_) -> str:
+def _summarize_openai_compatible(prompt: str, model: str, api_base: str = "", api_key: str = "", **_) -> str:
     try:
         import openai
     except ImportError:
@@ -357,7 +482,7 @@ def _summarize_openai_compatible(text: str, model: str, prompt: str, api_base: s
     try:
         stream = client.chat.completions.create(
             model=model,
-            messages=[{"role": "user", "content": prompt.format(text=text)}],
+            messages=[{"role": "user", "content": prompt}],
             stream=True,
         )
         for chunk in stream:
@@ -392,25 +517,56 @@ def summarize(
     api_key: str = "",
     taxonomy: str = "",
     auto_tags: bool = True,
+    meta: dict | None = None,
+    num_ctx: int = DEFAULT_NUM_CTX,
+    tags_backend: str = "llm",
+    tags_api_base: str = "",
+    tags_model: str = "",
+    tags_api_key: str = "",
+    tags_threshold: float = 0.5,
 ) -> SummaryInfo:
-    """Summarize text using the specified LLM backend."""
+    """Summarize text using the specified LLM backend.
+
+    tags_backend: "llm" asks the summarizer for a trailing Tags: line (parsed
+    from free text); "decision" asks a Jev/Kev-compatible decision model for a
+    calibrated probability per taxonomy tag and falls back to "llm" if the
+    decision endpoint is unavailable.
+    """
     if not text.strip():
         raise ValueError("No text to summarize")
     if backend not in BACKENDS:
         raise ValueError(f"Unknown backend: {backend}. Available: {', '.join(BACKENDS.keys())}")
 
-    prompt = prompt or DEFAULT_PROMPT
-    if auto_tags:
-        prompt += _tag_instruction(taxonomy)
+    template = prompt or DEFAULT_PROMPT
+    use_decision_tags = auto_tags and tags_backend == "decision" and bool(taxonomy)
+    if auto_tags and not use_decision_tags:
+        template += _tag_instruction(taxonomy)
+
+    context = format_context(meta)
+    rendered = render_prompt(template, text, context)
+    num_ctx = _fit_num_ctx(rendered, num_ctx)
 
     fn = BACKENDS[backend]
-    raw_summary = fn(text=text, model=model, prompt=prompt, api_base=api_base, api_key=api_key)
+    raw_summary = fn(prompt=rendered, model=model, api_base=api_base, api_key=api_key, num_ctx=num_ctx)
 
-    tags = []
-    if auto_tags:
+    tags: list[str] = []
+    if auto_tags and not use_decision_tags:
         summary, tags = _parse_tags_from_summary(raw_summary)
     else:
-        summary = raw_summary
+        summary = raw_summary.strip()
+
+    validate_summary(summary, len(text))
+
+    if use_decision_tags:
+        from grab.tags import DecisionError, decide_tags
+        try:
+            tags = decide_tags(
+                text=text, taxonomy=taxonomy, api_base=tags_api_base, model=tags_model,
+                api_key=tags_api_key, threshold=tags_threshold, max_tags=MAX_TAGS,
+                context=context,
+            )
+        except DecisionError as e:
+            log(f"warning: decision tagger unavailable ({e}); tags skipped")
 
     if output_path:
         output_path = Path(output_path)
@@ -461,6 +617,7 @@ def summarize_file(
 
 def main() -> None:
     import argparse
+
     from grab.config import load as load_config
     config = load_config()
     parser = argparse.ArgumentParser(prog="grab-summarize", description="Summarize a transcript file")

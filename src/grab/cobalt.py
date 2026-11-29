@@ -63,8 +63,7 @@ def needs_cobalt(url: str) -> bool:
     """Check if URL is from a platform that benefits from cobalt."""
     parsed = urlparse(url)
     domain = parsed.netloc.lower()
-    if domain.startswith("www."):
-        domain = domain[4:]
+    domain = domain.removeprefix("www.")
     # Instagram stories/highlights: yt-dlp handles them, cobalt does not.
     if "instagram.com" in domain and parsed.path.lstrip("/").startswith("stories/"):
         return False
@@ -122,7 +121,8 @@ def _find_cookie_db(browser: str) -> tuple[Path, bool] | None:
 
 def _copy_db(db_path: Path) -> Path:
     """Copy a DB to a temp file to avoid locks and path issues."""
-    import tempfile, shutil as sh
+    import shutil as sh
+    import tempfile
     tmp = Path(tempfile.mktemp(suffix=".sqlite"))
     sh.copy2(db_path, tmp)
     return tmp
@@ -156,8 +156,8 @@ def _extract_cookies_chromium(db_path: Path, domains: list[str], browser: str = 
     (or 'peanuts' fallback). Handles DB version 24+ SHA256 domain prefix.
     """
     try:
-        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
         from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
     except ImportError:
         log("cryptography package required for Chromium cookie decryption: uv pip install cryptography")
         return []

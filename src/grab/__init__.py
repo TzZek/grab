@@ -1,10 +1,10 @@
 """grab - download and compress media for target platforms."""
 
-from dataclasses import dataclass, asdict
 import json
 import os
 import re
 import sys
+from dataclasses import asdict, dataclass
 
 from grab.util import add_folder_paths
 

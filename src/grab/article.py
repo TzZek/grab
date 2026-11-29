@@ -10,7 +10,7 @@ Run directly: grab article <url>
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -59,7 +59,11 @@ def _get_browser_cookies(browser: str, domain: str) -> dict[str, str]:
     Returns a name→value dict.
     """
     try:
-        from grab.cobalt import _find_cookie_db, _extract_cookies_firefox, _extract_cookies_chromium
+        from grab.cobalt import (
+            _extract_cookies_chromium,
+            _extract_cookies_firefox,
+            _find_cookie_db,
+        )
     except ImportError:
         return {}
 
@@ -70,8 +74,7 @@ def _get_browser_cookies(browser: str, domain: str) -> dict[str, str]:
 
     # Build domain variants: .example.com, example.com, www.example.com
     base = domain.lstrip(".")
-    if base.startswith("www."):
-        base = base[4:]
+    base = base.removeprefix("www.")
     domains = [base, f".{base}", f"www.{base}", f".www.{base}"]
 
     if is_firefox:
@@ -115,6 +118,32 @@ def fetch_html(url: str, cookies: dict[str, str] | None = None) -> str:
         raise
 
 
+def _looks_like_navigation(text: str) -> bool:
+    """A headline list reads as many short bullet lines; prose does not."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 5:
+        return False
+    bullets = sum(1 for ln in lines if ln.startswith(("- ", "* ", "• ")))
+    short = sum(1 for ln in lines if len(ln) < 160)
+    return bullets >= len(lines) * 0.5 or (short >= len(lines) * 0.9 and len(text) < 6000)
+
+
+def _readability_fallback(html: str) -> tuple[str, str]:
+    try:
+        import trafilatura
+        from readability import Document
+    except ImportError:
+        return "", ""
+    try:
+        doc = Document(html)
+        fragment = doc.summary()
+        text = trafilatura.extract(fragment, include_comments=False, include_tables=True) or ""
+        return text.strip(), (doc.short_title() or "").strip()
+    except Exception as e:  # noqa: BLE001 - fallback must never break the primary path
+        vlog(f"readability fallback failed: {e}")
+        return "", ""
+
+
 def extract_article(html: str, url: str = "") -> ArticleInfo:
     """Extract article text and metadata from HTML."""
     try:
@@ -129,6 +158,16 @@ def extract_article(html: str, url: str = "") -> ArticleInfo:
         raise RuntimeError(f"Could not extract article content from {url or 'HTML'}")
 
     text = doc.text
+    if _looks_like_navigation(text):
+        # trafilatura sometimes locks onto a "more stories" sidebar on news
+        # sites and returns a list of headlines; readability scores by text
+        # density and is much harder to fool that way.
+        alt_text, alt_title = _readability_fallback(html)
+        if alt_text and not _looks_like_navigation(alt_text):
+            vlog(f"trafilatura returned a link list ({len(text)} chars); readability found {len(alt_text)} chars")
+            text = alt_text
+            if not doc.title and alt_title:
+                doc.title = alt_title
     if len(text) > MAX_TEXT_CHARS:
         log(f"text truncated from {len(text)} to {MAX_TEXT_CHARS} chars")
         text = text[:MAX_TEXT_CHARS] + "\n\n[... truncated ...]"

@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from grab import log, vlog
+from grab import vlog
 
 
 class DetectionError(Exception):
@@ -65,7 +65,7 @@ _FEED_PATTERN = re.compile(r"(/feed|/rss|/atom|\.rss|\.atom)(/|$)", re.IGNORECAS
 
 
 def _strip_www(domain: str) -> str:
-    return domain[4:] if domain.startswith("www.") else domain
+    return domain.removeprefix("www.")
 
 
 def _sniff_feed(url: str) -> bool:
@@ -95,11 +95,7 @@ def detect_from_url(url: str) -> str | None:
         result = PDF
 
     # Podcast platforms
-    elif domain == "podcasts.apple.com":
-        result = PODCAST
-    elif domain == "open.spotify.com" and path.startswith("/episode"):
-        result = PODCAST
-    elif domain in PODCAST_DOMAINS:
+    elif domain == "podcasts.apple.com" or domain == "open.spotify.com" and path.startswith("/episode") or domain in PODCAST_DOMAINS:
         result = PODCAST
 
     # Media platforms
