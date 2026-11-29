@@ -302,6 +302,119 @@ def _parse_tags_from_summary(text: str) -> tuple[str, list[str]]:
     return summary, tags
 
 
+TITLE_MAX_CHARS = 60
+
+_TITLE_PROMPT = """Write a plain, accurate title for the {kind} summarized below.
+
+The original title is: "{original}"
+Original titles are often clickbait or vague. Yours must say what the {kind} actually covers, so that someone scanning a list of notes months later knows what is in it.
+
+Rules:
+- Aim for 30 to 50 characters. Never more than {max_chars}. One idea, not a list of three.
+- Name the concrete subject. No hype, no questions, no "you", no exclamation marks, no emoji.
+- Do not start with "How", "Why", "The Truth About", "A Guide to" or similar filler when a direct noun phrase works.
+- Keep proper nouns from the content (tools, people, companies) when they are the subject.
+- The summary comes from speech recognition, which misspells names. When a name also appears in the original title or channel, use that spelling.
+- Do not invent anything that is not in the summary.
+- Title Case. No quotes, no trailing period.
+- If the original title is already plain and accurate, return it unchanged.
+
+Reply with the title on a single line and nothing else.
+{context}
+SUMMARY:
+{summary}
+"""
+
+_TITLE_JUNK_RE = re.compile(r"^(?:title|new title|suggested title)\s*[:\-]\s*", re.IGNORECASE)
+
+
+def clean_title(raw: str, max_chars: int = TITLE_MAX_CHARS) -> str:
+    """Reduce a model reply to a usable one-line title, or '' if it is not one.
+
+    Models wrap titles in quotes or markdown, prepend "Title:", or add a
+    second line of explanation. Anything still too long after cleanup is
+    rejected rather than truncated: a cut-off title is worse than the original.
+    """
+    for line in raw.strip().splitlines():
+        line = line.strip().strip("#*`").strip()
+        if line:
+            break
+    else:
+        return ""
+    line = _TITLE_JUNK_RE.sub("", line).strip()
+    line = line.strip("\"'\u201c\u201d\u2018\u2019").strip()
+    line = re.sub(r"\s+", " ", line).rstrip(".")
+    line = line.replace("\u2014", "-").replace("\u2013", "-")
+    # Generous slack over the requested length; models overshoot by a word.
+    if not line or len(line) > max_chars + 15 or len(line) < 4:
+        return ""
+    return line
+
+
+def _quiet_call(backend: str, **kwargs) -> str:
+    """Run a backend without its "summarizing..." line and token progress.
+
+    The backends narrate to stderr as if writing the summary; for a
+    one-line follow-up that reads as the summary being generated twice.
+    """
+    import contextlib
+    import io
+    with contextlib.redirect_stderr(io.StringIO()):
+        return BACKENDS[backend](**kwargs)
+
+
+def generate_title(
+    summary: str,
+    original_title: str = "",
+    backend: str = "ollama",
+    model: str = "",
+    api_base: str = "",
+    api_key: str = "",
+    meta: dict | None = None,
+    kind: str = "video",
+    max_chars: int = TITLE_MAX_CHARS,
+) -> str:
+    """Ask the summarizer model for a descriptive title based on the summary.
+
+    Returns '' when the model gives nothing usable, so callers keep the
+    original. Works from the summary rather than the transcript: it is short,
+    already distilled, and the model is still loaded from writing it.
+    """
+    if not summary.strip() or backend not in BACKENDS:
+        return ""
+    channel = (meta or {}).get("channel") or (meta or {}).get("uploader") or (meta or {}).get("show") or ""
+    context = f"Channel: {channel}\n" if channel else ""
+    prompt = _TITLE_PROMPT.format(
+        kind=kind, original=original_title.replace('"', "'"), max_chars=max_chars,
+        context=context, summary=summary.strip()[:6000],
+    )
+    log("generating descriptive title...")
+    try:
+        raw = _quiet_call(backend, prompt=prompt, model=model, api_base=api_base,
+                          api_key=api_key, num_ctx=8192)
+    except Exception as e:  # noqa: BLE001 - a title is optional; never fail the note over it
+        log(f"warning: title generation failed ({e}); keeping original title")
+        return ""
+    title = clean_title(raw, max_chars)
+    if len(title) > max_chars:
+        # Models overshoot a character budget. One explicit shortening pass
+        # works better than truncating, which cuts the title mid-thought.
+        shorten = (f"Shorten this title to at most {max_chars} characters. Keep the main subject, "
+                   f"drop secondary details. Title Case, no quotes. Reply with the title only.\n\n{title}")
+        try:
+            shorter = clean_title(_quiet_call(backend, prompt=shorten, model=model, api_base=api_base,
+                                              api_key=api_key, num_ctx=2048), max_chars)
+        except Exception:  # noqa: BLE001 - keep the first attempt
+            shorter = ""
+        if shorter and len(shorter) < len(title):
+            title = shorter
+        if len(title) > max_chars:
+            title = ""
+    if not title:
+        vlog(f"title generation returned nothing usable: {raw[:80]!r}")
+    return title
+
+
 @dataclass
 class SummaryInfo:
     summary: str

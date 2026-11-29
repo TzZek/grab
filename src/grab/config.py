@@ -34,6 +34,9 @@ DEFAULTS = {
     "obsidian_pdf_folder": "reference/documents",
     "obsidian_article_folder": "reference/articles",
     "obsidian_podcast_folder": "reference/podcasts",
+    # Replace clickbait video/podcast titles with a descriptive one generated
+    # from the summary. The original stays in frontmatter and as an alias.
+    "retitle_videos": "false",
     # Where transcript notes go; empty = same folder as the summary note.
     "obsidian_transcript_folder": "",
     # Vault note filenames: "<prefix> <title cut to note_title_max chars>".

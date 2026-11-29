@@ -257,6 +257,40 @@ def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Nam
     return Path(compress(input_path=downloaded_path, preset=preset, output_path=out).path)
 
 
+def _retitle(note_meta: dict, summary: str, args: argparse.Namespace, config: dict,
+             media_path: Path | None, kind: str, dest_dir: Path | None = None) -> None:
+    """Swap the source's title for a descriptive one generated from the summary.
+
+    The original is kept in note_meta["original_title"] so the note can record
+    it and alias it. Leaves note_meta untouched when generation fails. A note
+    that already exists for this source keeps its current title, so re-grabs
+    are stable and hand-corrected titles survive.
+    """
+    from grab.obsidian import existing_retitle, load_video_metadata
+    from grab.summarize import generate_title
+
+    # The title may only exist in the yt-dlp sidecar at this point.
+    original = note_meta.get("title") or (load_video_metadata(media_path).get("title") if media_path else "") or ""
+    url = note_meta.get("webpage_url") or note_meta.get("original_url") or note_meta.get("source") or ""
+    kept = existing_retitle(dest_dir, url) if dest_dir else ""
+    new_title = kept or generate_title(
+        summary=summary, original_title=original,
+        backend=args.summarize_backend or config.get("summarize_backend", "ollama"),
+        model=args.summarize_model or config.get("summarize_model", ""),
+        api_base=config.get("summarize_api_base", ""),
+        api_key=config.get("summarize_api_key", ""),
+        meta=note_meta, kind=kind,
+        max_chars=int(config.get("note_title_max", "60") or 60),
+    )
+    if not new_title or new_title == original:
+        return
+    if not args.json:
+        log(f"retitled: {original!r} -> {new_title!r}")
+    note_meta["title"] = new_title
+    if original:
+        note_meta["original_title"] = original
+
+
 def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: dict,
                         content_type: str, folder_key: str, default_folder: str,
                         output_path: Path, meta: dict | None = None,
@@ -298,6 +332,10 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
         vault = Path(vault_path)
         note_meta = dict(meta or {})
         note_meta.setdefault("source", url)
+        if (content_type in ("video-note", "podcast-note")
+                and str(config.get("retitle_videos", "false")).lower() == "true"):
+            _retitle(note_meta, s_info.summary, args, config, media_path, prompt_type,
+                     dest_dir=vault / config.get(folder_key, default_folder))
         note_path = write_note(
             summary=s_info.summary, vault_path=vault,
             folder=config.get(folder_key, default_folder),

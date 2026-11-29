@@ -114,6 +114,48 @@ def _resolve_meta(media_path: Path | None, meta: dict | None) -> tuple[dict, str
     return meta, title
 
 
+def _yq(value: object) -> str:
+    """Quote a value for a double-quoted YAML scalar."""
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _original_title(meta: dict, title: str) -> str:
+    """The source's own title, when the note is being filed under a new one."""
+    original = (meta.get("original_title") or "").strip()
+    return original if original and original != title else ""
+
+
+_GRAB_NOTE_TYPES = ("video-note", "pdf-note", "article-note", "podcast-note")
+
+
+def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path) -> None:
+    """Delete an earlier grab note for the same source URL.
+
+    A note's filename comes from its title, and a generated title can differ
+    between runs, so grabbing a URL twice would otherwise leave two notes for
+    one source. Only notes grab wrote (by frontmatter type) with an identical
+    source are touched, along with the transcript note they link to.
+    """
+    if not url or not dest_dir.is_dir():
+        return
+    needle = f"source: {_yq(url)}"
+    for path in dest_dir.glob("*.md"):
+        if path == keep:
+            continue
+        try:
+            head = path.read_text()[:4000]
+        except OSError:
+            continue
+        if needle not in head or not any(f"type: {t}\n" in head for t in _GRAB_NOTE_TYPES):
+            continue
+        link = re.search(r"\*\*Full transcript:\*\* \[\[(.+?)\]\]", head)
+        if link:
+            for t_path in vault_path.rglob(f"{link.group(1)}.md"):
+                t_path.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        log(f"replaced earlier note for this source: {path.name}")
+
+
 def write_transcript(
     transcript: str,
     vault_path: Path,
@@ -128,14 +170,13 @@ def write_transcript(
     url = meta.get("webpage_url") or meta.get("original_url") or ""
     author = meta.get("channel") or meta.get("uploader") or ""
 
-    frontmatter = f"""---
-tags:
-  - transcript
-type: transcript
-title: "{title}"
-author: "{author}"
-source: "{url}"
----"""
+    fm = ["---", "tags:", "  - transcript", "type: transcript",
+          f"title: {_yq(title)}", f"author: {_yq(author)}", f"source: {_yq(url)}"]
+    original = _original_title(meta, title)
+    if original:
+        fm += [f"original_title: {_yq(original)}", "aliases:", f"  - {_yq('Transcript: ' + original)}"]
+    fm.append("---")
+    frontmatter = "\n".join(fm)
 
     content = f"{frontmatter}\n\n# Transcript: {title}\n\n{transcript}\n"
 
@@ -184,10 +225,16 @@ def write_note(
         "tags:",
         tags_yaml,
         f'type: {content_type}',
-        f'title: "{title}"',
-        f'author: "{author}"',
-        f'source: "{url}"',
+        f'title: {_yq(title)}',
+        f'author: {_yq(author)}',
+        f'source: {_yq(url)}',
     ]
+    # A retitled note keeps the source's own title: as a field for reference,
+    # and as an alias so Obsidian's quick switcher and search find the note by
+    # the name it had on YouTube.
+    original = _original_title(meta, title)
+    if original:
+        fm_lines += [f"original_title: {_yq(original)}", "aliases:", f"  - {_yq(original)}"]
 
     if content_type == "pdf-note":
         pages = meta.get("pages") or ""
@@ -221,6 +268,12 @@ def write_note(
 
     fm_lines.append("---")
     frontmatter = "\n".join(fm_lines)
+
+    dest_dir = vault_path / folder
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
+    # Before the transcript is written: the old pair may share its name.
+    _remove_stale_notes(vault_path, dest_dir, url, keep=note_path)
 
     # Write transcript companion note if provided
     transcript_link = ""
@@ -275,6 +328,9 @@ def write_note(
         if duration:
             info_parts.append(f"**Duration:** {duration}")
 
+    if original:
+        info_parts.insert(0, f"**Original title:** {original}")
+
     callout = ""
     if info_parts:
         callout_body = "\n".join(f"> {p}" for p in info_parts)
@@ -282,11 +338,29 @@ def write_note(
 
     note_content = f"{frontmatter}\n\n# {title}\n{callout}{transcript_link}\n{summary}\n"
 
-    dest_dir = vault_path / folder
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
     note_path.write_text(note_content)
     return note_path
+
+
+def existing_retitle(dest_dir: Path, url: str) -> str:
+    """Title of an already-retitled grab note for this source URL, or ''.
+
+    Lets a re-grab keep the name the note already has, including one the
+    user corrected by hand, instead of generating a different one each run.
+    """
+    if not url or not dest_dir.is_dir():
+        return ""
+    needle = f"source: {_yq(url)}"
+    for path in sorted(dest_dir.glob("*.md")):
+        try:
+            head = path.read_text()[:4000]
+        except OSError:
+            continue
+        if needle in head and "\noriginal_title: " in head:
+            m = re.search(r'^title: "(.*)"$', head, re.MULTILINE)
+            if m:
+                return m.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    return ""
 
 
 def open_uri(vault_path: Path, note_path: Path) -> str:

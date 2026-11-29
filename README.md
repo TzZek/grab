@@ -342,6 +342,30 @@ note_title_max = "60"
 obsidian_transcript_folder = "reference/transcripts"   # empty = next to the summary
 ```
 
+#### Descriptive titles for videos
+
+YouTube titles are often clickbait ("we're so back", "If you have a Claude sub,
+watch this") and tell you nothing when you scan your notes later. With
+`retitle_videos` on, grab asks the summarizer for a plain title based on the
+finished summary and files the note under that instead:
+
+```bash
+grab config set retitle_videos true
+```
+
+```
+retitled: "we're so back" -> 'Mitchell Hashimoto Solves GTK Flicker Bug with AI'
+```
+
+- Applies to videos and podcasts only. Article and PDF titles are left alone.
+- The original title is kept in frontmatter as `original_title`, shown in the
+  info callout, and added to `aliases`, so Obsidian's quick switcher and search
+  still find the note by its YouTube name.
+- Titles respect `note_title_max`. If the model gives nothing usable, the
+  original title is kept.
+- Grabbing a URL that already has a note reuses that note's title (including
+  one you edited by hand) and replaces the old note rather than adding a second.
+
 Notes include:
 - **YAML frontmatter**: tags (auto-generated from category + channel), title, author, source URL, date, duration
 - **Info callout**: channel, URL, duration at a glance
