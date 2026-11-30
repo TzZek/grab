@@ -76,6 +76,11 @@ def load() -> dict:
         if isinstance(value, dict):
             continue  # nested tables (e.g. [profiles]) handled separately
         config[key] = value
+    # Expand ~ so the same config file works on machines with different homes.
+    for key in ("output_dir", "obsidian_vault"):
+        value = config.get(key)
+        if isinstance(value, str) and value.startswith("~"):
+            config[key] = str(Path(value).expanduser())
     return config
 
 

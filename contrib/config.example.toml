@@ -1,0 +1,48 @@
+# Example ~/.config/grab/config.toml for the full local pipeline:
+# download -> whisper.cpp -> Ollama summary -> Kev tags -> Obsidian notes.
+#
+#   mkdir -p ~/.config/grab && cp contrib/config.example.toml ~/.config/grab/config.toml
+#
+# Adjust the two paths, then run `grab doctor` to see what is still missing.
+
+output_dir = "~/Pictures/content"
+obsidian_vault = "~/obsidian-git-sync"
+
+default_quality = "1080"
+filename_template = "{source}_{title}_{date}"
+organize_by_type = "true"
+cookies_from_browser = "brave"
+
+# Transcription: whisper.cpp built with Vulkan (see README)
+transcribe_backend = "whisper.cpp"
+transcribe_model = "large-v3-turbo"
+
+# Summaries: local Ollama
+summarize_backend = "ollama"
+summarize_model = "qwen3.8:27b"
+summarize_num_ctx = "32768"
+
+# Tags: Kev decision model picks from a fixed taxonomy (see contrib/kev.service).
+# Without Kev, set tags_backend = "llm" and the summarizer writes the tags.
+auto_tags = "true"
+auto_tags_taxonomy = "security, threat-intel, policy, ai, privacy, devops, cloud, malware, vulnerability, incident-response"
+tags_backend = "decision"
+tags_api_base = "http://localhost:8009"
+tags_model = "kev-latest"
+tags_threshold = "0.5"
+
+# Vault layout
+obsidian_folder = "reference/videos"
+obsidian_pdf_folder = "reference/documents"
+obsidian_article_folder = "reference/articles"
+obsidian_podcast_folder = "reference/podcasts"
+obsidian_transcript_folder = "reference/transcripts"
+
+# Note naming: "SUM <title>" / "TRAN <title>", descriptive titles for videos
+note_summary_prefix = "SUM"
+note_transcript_prefix = "TRAN"
+note_title_max = "60"
+retitle_videos = "true"
+
+archive_articles = "false"
+pdf_articles = "false"

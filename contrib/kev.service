@@ -1,0 +1,21 @@
+# User systemd unit for the Kev decision model used by tags_backend = "decision".
+#
+#   git clone https://github.com/jaredpalmer/kev.git ~/.local/src/kev
+#   cd ~/.local/src/kev && uv sync --extra serve
+#   cp contrib/kev.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now kev
+#
+# Kev pins torch<2.9. On AMD with ROCm (wheels start at 2.9) install torch
+# from the ROCm index over it; that works despite the pin.
+[Unit]
+Description=Kev decision model server (Jev-compatible /v1/systemone)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/src/kev
+ExecStart=%h/.local/src/kev/.venv/bin/python -m kev.serve --run jaredpalmer/kev-9b --port 8009
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

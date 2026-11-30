@@ -87,6 +87,7 @@ Subcommands (each runs standalone, see --help for each):
   grab image <file/url>   grab archive submit <url>
   grab transcribe <file>  grab summarize <file>
   grab gif <file>         grab cobalt status      grab presets
+  grab doctor             check that this machine has everything the config needs
 
 Profiles (~/.config/grab/config.toml [profiles.NAME] sections):
   grab <url> --profile research         apply your saved profile
@@ -663,6 +664,7 @@ _SUBCOMMANDS = {
     "cobalt": ("grab.cobalt", "main", "grab-cobalt"),
     "archive": ("grab.archive", "main", "grab-archive"),
     "presets": ("grab.presets", "main", "grab-presets"),
+    "doctor": ("grab.doctor", "main", "grab-doctor"),
     "tags": ("grab.tags", "main", "grab tags"),
     "ui": ("grab.tui", "main", "grab ui"),
 }

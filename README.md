@@ -11,6 +11,18 @@ uv venv && source .venv/bin/activate
 uv pip install -e .
 ```
 
+Setting up a second machine, or want the whole local pipeline (transcription,
+summaries, tags, Obsidian)? See [docs/new-machine.md](docs/new-machine.md).
+`grab doctor` reports what a machine is still missing:
+
+```
+$ grab doctor
+  [ ok ] ffmpeg           /usr/bin/ffmpeg
+  [ ok ] yt-dlp           2026.11.23 (bundled)
+  [FAIL] ollama model     qwen3.8:27b not pulled; run: ollama pull qwen3.8:27b
+  [warn] decision tagger  not reachable at http://localhost:8009; tags will be skipped
+```
+
 ### Optional dependencies
 
 ```bash
