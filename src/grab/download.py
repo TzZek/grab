@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from grab import MediaInfo, log, vlog
+from grab.image import IMAGE_EXTENSIONS
 from grab.probe import probe
 from grab.util import human_size, ytdlp_cmd
 
@@ -36,6 +37,16 @@ _INSTAGRAM_STORY_RE = re.compile(
 def is_instagram_story(url: str) -> bool:
     """Match Instagram story or highlight URLs."""
     return bool(_INSTAGRAM_STORY_RE.match(url))
+
+
+_INSTAGRAM_REEL_RE = re.compile(
+    r"^https?://(?:[\w-]+\.)*instagram\.com/(?:[\w.]+/)?reels?/[\w-]+(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_instagram_reel(url: str) -> bool:
+    return bool(_INSTAGRAM_REEL_RE.match(url))
 
 
 # Kick sits behind Cloudflare bot protection that rejects yt-dlp's default
@@ -142,7 +153,12 @@ def download_cobalt(
     if status in ("redirect", "tunnel"):
         dl_url = data["url"]
     elif status == "picker":
-        return _download_cobalt_picker(data["picker"], output_dir)
+        if not is_instagram_reel(url):
+            return _download_cobalt_picker(data["picker"], output_dir)
+        dl_url = next((item["url"] for item in data["picker"]
+                       if item.get("type") == "video" and item.get("url")), None)
+        if not dl_url:
+            return None
     elif status == "error":
         code = data.get("error", {}).get("code", "unknown")
         log(f"cobalt error: {code}")
@@ -157,6 +173,10 @@ def download_cobalt(
         # Try to get extension from content-type or URL
         ct = stream.headers.get("content-type", "")
         ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or ".mp4"
+        # Instagram sometimes serves only the Reel cover to cobalt.
+        if is_instagram_reel(url) and (ct.lower().startswith("image/") or ext.lower() in IMAGE_EXTENSIONS):
+            log("cobalt returned a Reel cover instead of video")
+            return None
         # Use Content-Disposition filename if available (often has username/title)
         cd_name = _name_from_content_disposition(stream.headers.get("content-disposition", ""))
         if cd_name:
@@ -454,7 +474,6 @@ def download_ytdlp(
     cmd += _ytdlp_impersonate_args(url)
 
     cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
-    cmd += cookie_args
 
     if audio_only:
         # bestaudio avoids pulling the full video just to strip it: Twitch
@@ -467,11 +486,16 @@ def download_ytdlp(
             "--merge-output-format", "mp4",
         ]
 
-    cmd.append(url)
     log("downloading via yt-dlp...")
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run([*cmd, *cookie_args, url], capture_output=True, text=True)
+        if result.returncode and cookie_args and is_instagram_reel(url):
+            # A stale Instagram session can break extraction of public Reels.
+            log("retrying Instagram Reel without cookies...")
+            public = subprocess.run([*cmd, url], capture_output=True, text=True)
+            if public.returncode == 0:
+                result = public
     finally:
         if cookies_file:
             try:
@@ -608,7 +632,7 @@ def download(
         except RuntimeError as e:
             # Image posts have no video for yt-dlp to grab. Fall back to
             # gallery-dl, which returns the photo(s) as a gallery.
-            if audio_only or not _is_no_video_error(str(e)):
+            if audio_only or is_instagram_reel(url) or not _is_no_video_error(str(e)):
                 raise
             log("no video in this post, fetching photos via gallery-dl...")
             paths = download_gallery_dl(url, output_dir, cookies_from_browser)
