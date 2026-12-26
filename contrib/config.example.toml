@@ -13,7 +13,7 @@ filename_template = "{source}_{title}_{date}"
 organize_by_type = "true"
 cookies_from_browser = "brave"
 
-# Transcription: whisper.cpp built with Vulkan (see README)
+# Transcription: whisper.cpp built with Vulkan (see docs/new-machine.md)
 transcribe_backend = "whisper.cpp"
 transcribe_model = "large-v3-turbo"
 

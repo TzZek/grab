@@ -137,7 +137,7 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     if t_backend == "whisper.cpp":
         binary = os.environ.get("WHISPER_CPP_BIN") or next(
             (shutil.which(n) for n in ("whisper-cli", "whisper-cpp", "whisper") if shutil.which(n)), None)
-        add(OK if binary else FAIL, "whisper.cpp", binary or "whisper-cli not on PATH (see README: whisper.cpp)")
+        add(OK if binary else FAIL, "whisper.cpp", binary or "whisper-cli not on PATH (see docs/new-machine.md)")
         model = Path(os.environ.get("WHISPER_CPP_MODEL",
                                     str(Path.home() / ".local/share/whisper.cpp" / f"ggml-{t_model}.bin")))
         add(OK if model.exists() else FAIL, "whisper model",
