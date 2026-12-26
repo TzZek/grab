@@ -162,7 +162,7 @@ any container works.
 
 Run `grab` with no arguments (or `grab ui [url]`) to get a form instead of
 flags. It reads a URL from the clipboard, detects the content type, and shows
-only the options that apply: size target and quality for videos, GIF
+only the options that apply: size target, quality, and clip times for videos, GIF
 settings, image format, archive/PDF for articles, and
 transcribe/summarize/Obsidian for anything with speech. Saved profiles appear
 as a dropdown.
@@ -171,6 +171,31 @@ The equivalent command line is rendered live above the buttons, so the flags
 are always visible. `ctrl+r` (or Enter in the URL field) runs it with output
 streaming in the log pane, `ctrl+y` copies the command to the clipboard for
 use in a shell or script, `ctrl+x` cancels a running job, `ctrl+q` quits.
+
+When a job is done, click the saved path in the log to open the file, or "show
+in folder" next to it to see it in your file manager. The same two buttons
+appear above the log for the last saved file, and `ctrl+o` opens it.
+
+Paste a video link and the title, channel, length, date and best quality appear
+under it, and a preview opens below the form: the first and last picture of the
+clip, or of the whole video while there are no clip times. If the video has
+chapters, pick one to fill in the clip times. Local files work the same way once
+a time is entered.
+
+- up/down moves a time by 1 second, shift+up/down by 10
+- `ctrl+g` plays the clip (without sound), `ctrl+g` again stops
+- `ctrl+t` opens or closes the preview, also without a clip time
+
+This looks up links to known video sites as soon as they are in the form, also
+when they came from the clipboard. To wait until you enter a time or press
+`ctrl+t`: `grab config set auto_preview false`.
+
+Nothing has to be downloaded first: pictures are read straight from the site. A quick version appears first and
+is replaced by a sharper one (up to 720p) when that has loaded.
+
+Real images are shown in terminals with kitty graphics (Ghostty, kitty) or sixel
+(foot, WezTerm, Konsole, Windows Terminal), also inside zellij. Elsewhere,
+including tmux, the picture is made of coarse blocks.
 
 The UI only ever launches `grab <url> <flags>`; everything below still works
 exactly the same from the command line, and `grab --help` is unchanged.
@@ -208,6 +233,30 @@ grab --batch urls.txt -p discord
 ```
 
 JSON output keeps `path` as the saved file and also includes `folder_path`, so you can choose whether to open the file itself or just its containing folder. Related file fields such as `text_path`, `srt_path`, and `json_path` get matching `*_folder_path` entries.
+
+### Clips and captions
+
+Get only part of a video or audio, from a link or a file you already have:
+
+```bash
+grab clip "https://youtube.com/watch?v=xyz" 12:30-13:45
+grab clip video.mp4 0:10-0:40 --captions -p discord
+grab clip video.mp4 1:02:03-                       # from there to the end
+grab "https://youtube.com/watch?v=xyz" --clip 90-120 --gif   # same thing as a flag
+```
+
+Times can be `12:30`, `1:02:03`, `90` (seconds) or `1h2m3s`. All other flags
+work on the clip: `-p`, `--gif`, `-a`, `--transcribe`, `--vault` and so on.
+
+- Where yt-dlp does the download, only the requested part is fetched, so a clip
+  from a long VOD is quick. Other sources are downloaded whole and then cut.
+- `--captions` transcribes the speech with your configured backend and burns it
+  into the picture. It also works without `--clip`, on the whole video.
+- Clips of local files are saved next to the original, which is never changed.
+- A clip saved with `--vault` gets its own note, whose source link opens the
+  video at the start of the clip on YouTube and Twitch.
+- Clips need a post with a single video; podcasts, stories, and carousels are not
+  supported.
 
 ### Supported platforms
 
@@ -565,7 +614,7 @@ grab <url> --profile podcast --no-archive   # explicit flags always win
 
 Profile values are additive: they fill in for flags you did not pass on the command line. Anything you pass explicitly (including `--no-archive`, `--no-pdf`, etc.) overrides the profile.
 
-Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archive`, `pdf`, `summarize`, `transcribe`, `preset`, `quality`, `convert`, `audio_only`, `no_compress`, `gif`, `gif_fps`, `gif_width`, `keep`, `json`, `language`, `transcribe_backend`, `transcribe_model`, `summarize_backend`, `summarize_model`.
+Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archive`, `pdf`, `summarize`, `transcribe`, `preset`, `quality`, `convert`, `audio_only`, `no_compress`, `gif`, `gif_fps`, `gif_width`, `clip`, `captions`, `keep`, `json`, `language`, `transcribe_backend`, `transcribe_model`, `summarize_backend`, `summarize_model`.
 
 ## Shell completion
 
@@ -584,6 +633,11 @@ eval "$(register-python-argcomplete grab)"
 After that, `grab --<TAB>` lists every flag, `grab archive <TAB>` shows subcommands, `grab <url> --convert <TAB>` offers `jpg/jpeg/png/webp`, `grab <url> -p <TAB>` completes preset names, and so on.
 
 ## Colored output
+
+Saved paths and Obsidian notes are written as links in a terminal. How to follow
+one depends on the terminal: usually ctrl+click, in foot `ctrl+shift+o` and then
+the letter shown. Links are left out over SSH, where they would point at the
+wrong machine, and when output is piped. `GRAB_LINKS=1` or `0` decides it by hand.
 
 grab emits ANSI color codes on stderr when it detects a terminal. Action lines (ending in `...`) are cyan, warnings are yellow, errors are red, and successful results (saved/downloaded/archived/extracted/summary) are green. Streaming progress is dim grey.
 

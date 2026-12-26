@@ -19,7 +19,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from grab import dim, log, vlog
+from grab import dim, log, vlog, log_file
 from grab.util import add_folder_paths, parse_srt
 
 DEFAULT_PROMPT = """You are summarizing a video transcript into a thorough reference note.
@@ -685,7 +685,7 @@ def summarize(
     if output_path:
         output_path = Path(output_path)
         output_path.write_text(summary)
-        log(f"summary saved: {output_path}")
+        log_file("summary saved", output_path)
 
     return SummaryInfo(
         summary=summary, source=backend, model=model or "(default)",

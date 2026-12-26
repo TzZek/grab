@@ -108,6 +108,8 @@ def _get_url_from_sidecar(input_path: Path) -> str | None:
         if name.exists():
             try:
                 data = json.loads(name.read_text())
+                if data.get("clip"):
+                    return None  # subtitles there cover the full video
                 return data.get("webpage_url") or data.get("original_url") or data.get("url")
             except (json.JSONDecodeError, OSError):
                 pass

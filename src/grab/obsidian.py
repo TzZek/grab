@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
-from grab import log
+from grab import link, links_enabled, log
 from grab.util import format_duration, sanitize_filename
 
 
@@ -420,12 +420,9 @@ def open_uri(vault_path: Path, note_path: Path) -> str:
 
 
 def print_link(vault_path: Path, note_path: Path) -> None:
-    """Print a clickable obsidian:// link to stderr using OSC 8 hyperlinks."""
+    """Print a clickable obsidian:// link, or the bare link where that won't work."""
     uri = open_uri(vault_path, note_path)
-    title = note_path.stem
-    # OSC 8 terminal hyperlink: \e]8;;URL\e\\LABEL\e]8;;\e\\
-    hyperlink = f"\033]8;;{uri}\033\\{title}\033]8;;\033\\"
-    log(f"open in obsidian: {hyperlink}")
+    log(f"open in obsidian: {link(note_path.stem, uri) if links_enabled() else uri}")
 
 
 def main() -> None:

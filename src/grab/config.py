@@ -55,6 +55,9 @@ DEFAULTS = {
     "archive_articles": "false",
     "pdf_articles": "false",
     "organize_by_type": "true",
+    # Look up a video link as soon as it is in the UI. "false" waits until a
+    # clip time is entered or the preview is opened.
+    "auto_preview": "true",
 }
 
 

@@ -108,6 +108,7 @@ class Media(CliCase):
 
 class Pipeline(CliCase):
     def test_podcast_goes_to_the_podcast_folder(self):
+        (self.dir / "a.mp3").touch()
         info = PodcastInfo("https://p/feed", "Real Title", "Show", str(self.dir / "a.mp3"), "5m00s", "", "",
                            episode_url="https://p/ep1")
         args = cli.build_parser().parse_args(["u", "--vault"])

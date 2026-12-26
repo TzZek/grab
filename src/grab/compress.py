@@ -27,7 +27,7 @@ _FLOOR_AUDIO_KBPS = 16
 # range and overshoots), so cap the smaller dimension: (below kbps, pixels).
 _LOW_BITRATE_SIZES = ((100, 240), (250, 360), (500, 480))
 
-_AUDIO_CODECS = {".mp3": "libmp3lame", ".ogg": "libopus", ".opus": "libopus"}
+AUDIO_CODECS = {".m4a": "aac", ".mp3": "libmp3lame", ".ogg": "libopus", ".opus": "libopus"}
 
 
 def _plan_bitrates(total_kbps: float, audio_kbps: int, has_video: bool, has_audio: bool) -> tuple[int, int]:
@@ -44,7 +44,7 @@ def _plan_bitrates(total_kbps: float, audio_kbps: int, has_video: bool, has_audi
 
 
 def _audio_args(output_path: Path, kbps: int) -> list[str]:
-    args = ["-c:a", _AUDIO_CODECS.get(output_path.suffix.lower(), "aac"), "-b:a", f"{kbps}k"]
+    args = ["-c:a", AUDIO_CODECS.get(output_path.suffix.lower(), "aac"), "-b:a", f"{kbps}k"]
     if kbps < 48:
         args += ["-ac", "1", "-ar", "24000"]
     return args

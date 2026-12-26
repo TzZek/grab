@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 
-from grab import log, vlog
+from grab import log, vlog, log_file
 
 # ---------------------------------------------------------------------------
 # archive.today / archive.ph submission
@@ -236,8 +236,7 @@ def save_pdf(url: str, output_path: Path, timeout: int = 60) -> Path | None:
             output_path.unlink(missing_ok=True)
         return None
 
-    size_kb = output_path.stat().st_size / 1024
-    log(f"saved pdf: {output_path.name} ({size_kb:.0f} KB)")
+    log_file("saved pdf", output_path)
     return output_path
 
 

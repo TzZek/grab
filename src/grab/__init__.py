@@ -5,8 +5,9 @@ import os
 import re
 import sys
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
-from grab.util import add_folder_paths
+from grab.util import add_folder_paths, human_size
 
 __version__ = "0.1.0"
 
@@ -98,6 +99,27 @@ def dim(text: str) -> str:
 
 def bold(text: str) -> str:
     return _wrap("1", text)
+
+
+def links_enabled() -> bool:
+    """Whether to write clickable links (OSC 8). The UI asks for them with
+    GRAB_LINKS=1. Over SSH a file link would point at the wrong machine."""
+    if "GRAB_LINKS" in os.environ:
+        return os.environ["GRAB_LINKS"] == "1"
+    return (sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
+            and not os.environ.get("SSH_CONNECTION"))
+
+
+def link(label: str, uri: str) -> str:
+    """The label as a terminal link, or as it is where links do not work."""
+    return f"\033]8;;{uri}\033\\{label}\033]8;;\033\\" if links_enabled() else label
+
+
+def log_file(label: str, path: str | Path) -> None:
+    """Report a finished file, e.g. 'saved: /videos/a.mp4 (3.1 MB)'."""
+    path = Path(path)
+    uri = path.resolve().as_uri()
+    log(f"{label}: {link(str(path), uri)} ({human_size(path.stat().st_size)})")
 
 
 # Prefix → ANSI code. Matched case-insensitively against the part of the

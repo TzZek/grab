@@ -17,6 +17,8 @@ dependencies = [
     "ollama>=0.4",
     # Interactive form UI (`grab` with no arguments / `grab ui`).
     "textual>=8.0",
+    # Turns video frames into characters for the UI's live preview.
+    "numpy>=1.26",
     # URL auto-detection routes PDFs and articles here without any opt-in,
     # so the extractors must be present or a plain `grab <url>` crashes.
     "pymupdf>=1.24",

@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from grab import MediaInfo, log, vlog
+from grab.clip import ClipRange, cut, write_sidecar
 from grab.image import IMAGE_EXTENSIONS
 from grab.probe import probe
 from grab.util import header_filename, human_size, ytdlp_cmd
@@ -499,8 +500,9 @@ def download_ytdlp(
     quality: str = "1080",
     audio_only: bool = False,
     cookies_from_browser: str = "",
+    clip: ClipRange | None = None,
 ) -> Path:
-    """Download via yt-dlp. Returns file path."""
+    """Download via yt-dlp, only the given range if clip is set. Returns file path."""
     out_template = str(output_dir / "%(title).60s.%(ext)s")
 
     cmd = [*ytdlp_cmd(), "--no-playlist", "--write-info-json", "-o", out_template]
@@ -518,10 +520,19 @@ def download_ytdlp(
         # "res" is the smaller dimension, so 1080 means 1080x1920 for vertical
         # video. A height<=1080 filter would drop those to 608x1080.
         quality = normalize_quality(quality)
-        if quality != "max":
-            cmd += ["-S", f"res:{quality}"]
+        sort = [f"res:{quality}"] if quality != "max" else []
+        if clip:
+            # Clips are re-encoded in the container they arrive in, and x264
+            # in mp4 is far faster than VP9 in webm.
+            sort = [*(sort or ["res"]), "ext:mp4:m4a"]
+        if sort:
+            cmd += ["-S", ",".join(sort)]
+    if clip:
+        cmd += ["--download-sections", clip.section, "--force-keyframes-at-cuts"]
+        if not audio_only:
+            cmd += ["--downloader-args", "ffmpeg_o:-crf 18 -preset veryfast"]
 
-    log("downloading via yt-dlp...")
+    log(f"downloading {clip.label} via yt-dlp..." if clip else "downloading via yt-dlp...")
 
     try:
         result = subprocess.run([*cmd, *cookie_args, url], capture_output=True, text=True)
@@ -588,8 +599,12 @@ def download(
     quality: str = "1080",
     audio_only: bool = False,
     cookies_from_browser: str = "",
+    clip: ClipRange | None = None,
 ) -> MediaInfo | list[MediaInfo]:
     """Download media and return its metadata.
+
+    With clip set, the result is just that range. yt-dlp fetches only the
+    part it needs; anything else is downloaded whole and cut here.
 
     Tries cobalt first (if api url provided), falls back to yt-dlp.
     Returns a list of MediaInfo for gallery/carousel posts.
@@ -644,6 +659,10 @@ def download(
     uploader = (meta or {}).get("uploader") or (meta or {}).get("channel") or ""
     if uploader:
         vlog(f"metadata: uploader={uploader}")
+    if clip:
+        # Fails here, before downloading, when the range is past the end.
+        clip = clip.within((meta or {}).get("duration"))
+    needs_cut = clip is not None
 
     if cobalt_api:
         result = download_cobalt(url, cobalt_api, output_dir, quality, audio_only)
@@ -663,7 +682,17 @@ def download(
 
     if path is None:
         try:
-            path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
+            if clip:
+                try:
+                    path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser, clip=clip)
+                    needs_cut = False
+                except RuntimeError as e:
+                    if _is_no_video_error(str(e)) or "could not authenticate" in str(e):
+                        raise
+                    vlog(f"partial download failed: {e}")
+                    log("could not fetch just that part, downloading the whole thing...")
+            if path is None:
+                path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
         except RuntimeError as e:
             # Image posts have no video for yt-dlp to grab. Fall back to
             # gallery-dl, which returns the photo(s) as a gallery.
@@ -687,6 +716,18 @@ def download(
                 except (json.JSONDecodeError, OSError):
                     pass
                 break
+
+    if clip:
+        sidecar = path.with_suffix(".info.json")
+        try:
+            details = json.loads(sidecar.read_text())
+        except (OSError, ValueError):
+            details = {k: v for k, v in (meta or {}).items() if k not in _INFO_JSON_DROP}
+        if needs_cut:
+            whole, path = path, cut(path, output_dir, clip)
+            if whole != path:
+                whole.unlink()
+        write_sidecar(path, details, url, clip)
 
     info = probe(path)
     info.uploader = uploader or None
