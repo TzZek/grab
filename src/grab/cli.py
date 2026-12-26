@@ -24,13 +24,14 @@ import grab
 from grab import dim, log
 from grab.compress import compress
 from grab.config import load as load_config
-from grab.download import download
+from grab.config import output_subdir
+from grab.download import download, normalize_quality
 from grab.gif import to_gif
 from grab.image import is_image, resize_image
 from grab.naming import deduplicate, generate_filename
 from grab.presets import MB, PRESETS, resolve_preset
 from grab.probe import probe
-from grab.util import human_size
+from grab.util import human_size, temp_dir
 
 
 def get_output_dir(cli_dir: str | None, config: dict, subfolder: str | None = None) -> Path:
@@ -43,9 +44,7 @@ def get_output_dir(cli_dir: str | None, config: dict, subfolder: str | None = No
     if cli_dir:
         d = Path(cli_dir)
     else:
-        d = Path(config["output_dir"])
-        if subfolder and str(config.get("organize_by_type", "true")).lower() != "false":
-            d = d / subfolder
+        d = output_subdir(config, subfolder)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -185,20 +184,13 @@ def _user_set_dests(parser: argparse.ArgumentParser, argv: list[str]) -> set[str
     """Return the set of argparse dest names whose flags appear in argv.
 
     Used to distinguish between "default value" and "user explicitly passed
-    this flag" so profiles never override explicit CLI input. Handles
-    --flag, --flag=value, --no-flag, and short forms.
+    this flag" so profiles never override explicit CLI input. argparse does
+    the reading, with every default suppressed, so attached values (-p8) and
+    abbreviated flags (--qual 720) are recognized too. Uses up the parser.
     """
-    flag_to_dest: dict[str, str] = {}
     for action in parser._actions:
-        for opt in action.option_strings:
-            flag_to_dest[opt] = action.dest
-    seen: set[str] = set()
-    for token in argv:
-        opt = token.split("=", 1)[0]
-        dest = flag_to_dest.get(opt)
-        if dest:
-            seen.add(dest)
-    return seen
+        action.default = argparse.SUPPRESS
+    return set(vars(parser.parse_args(argv)))
 
 
 def _apply_profile(args: argparse.Namespace, profile: dict, user_set: set[str]) -> None:
@@ -226,15 +218,26 @@ def _is_truthy(value) -> bool:
 
 
 def make_output_path(url: str, downloaded_path: Path, out_dir: Path, config: dict,
-                     ext: str | None = None, username: str | None = None) -> Path:
+                     ext: str | None = None, username: str | None = None, stem_suffix: str = "") -> Path:
     template = config.get("filename_template", "{source}_{username}_{title}_{date}")
     suffix = ext or downloaded_path.suffix
     name = generate_filename(url, title=downloaded_path.stem, template=template, ext=suffix, username=username)
-    return deduplicate(out_dir / name)
+    # The suffix goes on first: checking the name without it would miss a
+    # numbered file from an earlier carousel and overwrite it.
+    path = out_dir / name
+    return deduplicate(path.with_name(f"{path.stem}{stem_suffix}{path.suffix}"))
 
 
-def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Namespace, config: dict,
-                   username: str | None = None) -> Path:
+def process_media(info, url: str, downloaded_path: Path, out_dir: Path, args: argparse.Namespace, config: dict,
+                  username: str | None = None, output: Path | None = None, stem_suffix: str = "") -> Path | None:
+    """Compress to the preset if one applies. Returns None when nothing was written.
+
+    url is passed separately because args.url is empty for --batch runs.
+    """
+    def target(ext: str) -> Path:
+        return output or make_output_path(url, downloaded_path, out_dir, config, ext=ext,
+                                          username=username, stem_suffix=stem_suffix)
+
     preset_name = args.preset or config.get("default_preset") or None
     if not preset_name or args.no_compress:
         return None
@@ -247,15 +250,18 @@ def process_media(info, downloaded_path: Path, out_dir: Path, args: argparse.Nam
     # formats (webp/apng) fall through to ImageMagick, which keeps their
     # animation; ffmpeg cannot decode animated webp on every build.
     if info.media_type == "gif" and downloaded_path.suffix.lower() == ".gif":
-        out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=".gif", username=username)
-        return Path(to_gif(input_path=downloaded_path, output_path=out,
+        return Path(to_gif(input_path=downloaded_path, output_path=target(".gif"),
                            max_bytes=preset.max_bytes, width=preset.max_width).path)
     if is_image(downloaded_path):
-        out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=username)
-        return Path(resize_image(input_path=downloaded_path, output_path=out, max_bytes=preset.max_bytes,
+        return Path(resize_image(input_path=downloaded_path, output_path=target(downloaded_path.suffix),
+                                 max_bytes=preset.max_bytes,
                                  max_width=preset.max_width, max_height=preset.max_height).path)
-    out = args.output or make_output_path(args.url, downloaded_path, out_dir, config, ext=".mp4", username=username)
-    return Path(compress(input_path=downloaded_path, preset=preset, output_path=out).path)
+    ext = ".mp4"
+    if info.media_type == "audio":
+        # Audio stays audio; formats compress() cannot encode become m4a.
+        ext = downloaded_path.suffix.lower()
+        ext = ext if ext in (".mp3", ".m4a", ".ogg", ".opus") else ".m4a"
+    return Path(compress(input_path=downloaded_path, preset=preset, output_path=target(ext)).path)
 
 
 def _retitle(note_meta: dict, summary: str, args: argparse.Namespace, config: dict,
@@ -303,7 +309,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
     prompt_type = {"pdf-note": "document", "article-note": "article",
                    "podcast-note": "podcast", "video-note": "video"}.get(content_type, "video")
     prompt = config.get("summarize_prompt") or get_default_prompt(prompt_type)
-    do_auto_tags = config.get("auto_tags", "true").lower() == "true"
+    do_auto_tags = _is_truthy(config.get("auto_tags", "true"))
     taxonomy = config.get("auto_tags_taxonomy", "")
     s_info = run_summarize(
         text=text,
@@ -334,7 +340,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
         note_meta = dict(meta or {})
         note_meta.setdefault("source", url)
         if (content_type in ("video-note", "podcast-note")
-                and str(config.get("retitle_videos", "false")).lower() == "true"):
+                and _is_truthy(config.get("retitle_videos", "false"))):
             _retitle(note_meta, s_info.summary, args, config, media_path, prompt_type,
                      dest_dir=vault / config.get(folder_key, default_folder))
         note_path = write_note(
@@ -352,7 +358,9 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
             print_link(vault, note_path)
 
 
-def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespace, config: dict) -> None:
+def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespace, config: dict,
+                              content_type: str = "video-note", folder_key: str = "obsidian_folder",
+                              default_folder: str = "reference/videos", extra_meta: dict | None = None) -> None:
     """Run the transcribe → summarize → obsidian pipeline for media."""
     do_summarize = args.summarize or args.vault
     do_transcribe = args.transcribe or do_summarize
@@ -364,6 +372,7 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
     from grab.transcribe import transcribe as run_transcribe
     meta = load_video_metadata(final_path)
     meta["source"] = url
+    meta.update(extra_meta or {})
     t_info = run_transcribe(
         input_path=final_path, url=url,
         backend=args.transcribe_backend or config.get("transcribe_backend", "faster-whisper"),
@@ -371,6 +380,8 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
         language=args.language or config.get("transcribe_language", ""),
         output_dir=final_path.parent,
         initial_prompt=metadata_prompt(meta),
+        # Podcast pages and feeds have no subtitles to look for.
+        try_subs_first=content_type != "podcast-note",
     )
     if not args.json:
         log(f"transcript: {len(t_info.text)} chars via {t_info.source}")
@@ -378,8 +389,8 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
     if do_summarize:
         _summarize_to_vault(
             text=t_info.text, url=url, args=args, config=config,
-            content_type="video-note", folder_key="obsidian_folder",
-            default_folder="reference/videos", output_path=final_path.with_suffix(".summary.md"),
+            content_type=content_type, folder_key=folder_key,
+            default_folder=default_folder, output_path=final_path.with_suffix(".summary.md"),
             media_path=final_path, meta=meta,
         )
 
@@ -497,7 +508,17 @@ def run_podcast(url: str, args: argparse.Namespace, config: dict) -> None:
 
     if pod_info.path and (args.transcribe or args.summarize or args.vault):
         audio_path = Path(pod_info.path)
-        _run_transcribe_summarize(audio_path, url, args, config)
+        meta = {k: v for k, v in {
+            "title": pod_info.title, "show": pod_info.show, "date": pod_info.date,
+            "duration": pod_info.duration, "description": pod_info.description,
+        }.items() if v}
+        # The episode, not the feed: notes are matched by source, and a feed
+        # URL would make each new episode replace the previous one's note.
+        source = pod_info.episode_url or url
+        meta["source"] = source
+        _run_transcribe_summarize(audio_path, source, args, config, content_type="podcast-note",
+                                  folder_key="obsidian_podcast_folder",
+                                  default_folder="reference/podcasts", extra_meta=meta)
 
     print(pod_info.to_json())
     if not args.json:
@@ -510,39 +531,21 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
     # All items share the same uploader
     uploader = items[0].uploader if items else None
     results = []
+    if args.output and len(items) > 1:
+        log("warning: -o names a single file; ignoring it for a post with several items")
+    output = Path(args.output) if args.output and len(items) == 1 else None
     for i, info in enumerate(items):
         downloaded_path = Path(info.path)
         suffix_num = f"_{i+1}" if len(items) > 1 else ""
 
-        if is_image(downloaded_path) and info.media_type != "gif":
-            # Static images: resize if preset requires it, keep as image
-            preset_name = args.preset or config.get("default_preset") or None
-            if preset_name and not args.no_compress:
-                preset = resolve_preset(preset_name)
-                if info.size_bytes > preset.max_bytes:
-                    out = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
-                    out = out.with_stem(out.stem + suffix_num) if suffix_num else out
-                    final_path = Path(resize_image(input_path=downloaded_path, output_path=out,
-                                                   max_bytes=preset.max_bytes,
-                                                   max_width=preset.max_width,
-                                                   max_height=preset.max_height).path)
-                else:
-                    final_path = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
-                    final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
-                    shutil.copy2(downloaded_path, final_path)
-            else:
-                final_path = make_output_path(url, downloaded_path, out_dir, config, ext=downloaded_path.suffix, username=uploader)
-                final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
-                shutil.copy2(downloaded_path, final_path)
-        else:
-            # Videos and animated gifs in gallery: process normally
-            compressed = process_media(info, downloaded_path, out_dir, args, config, username=uploader)
-            if compressed:
-                final_path = compressed
-            else:
-                final_path = make_output_path(url, downloaded_path, out_dir, config, username=uploader)
-                final_path = final_path.with_stem(final_path.stem + suffix_num) if suffix_num else final_path
-                shutil.copy2(downloaded_path, final_path)
+        # Each item keeps its own type: photos are resized, videos and animated
+        # gifs compressed, and anything already small enough is just copied.
+        final_path = process_media(info, url, downloaded_path, out_dir, args, config,
+                                   username=uploader, output=output, stem_suffix=suffix_num)
+        if final_path is None:
+            final_path = output or make_output_path(url, downloaded_path, out_dir, config,
+                                                    username=uploader, stem_suffix=suffix_num)
+            shutil.copy2(downloaded_path, final_path)
 
         final_info = probe(final_path)
         results.append(final_info.to_dict())
@@ -553,13 +556,9 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
 
 
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
-    from grab.detect import ARTICLE, IMAGE, PDF, PODCAST, DetectionError, detect
+    from grab.detect import ARTICLE, IMAGE, PDF, PODCAST, detect
 
-    try:
-        content_type = detect(url)
-    except DetectionError as e:
-        log(str(e))
-        sys.exit(1)
+    content_type = detect(url)
     log(f"detected: {content_type}")
 
     if content_type == PDF:
@@ -579,11 +578,18 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     else:
         subfolder = "videos"
     out_dir = get_output_dir(args.dir, config, subfolder)
-    quality = args.quality or config.get("default_quality", "1080")
+    quality = args.quality or config.get("default_quality") or "1080"
     cobalt = args.cobalt or config.get("cobalt_api") or None
     cookies = config.get("cookies_from_browser", "")
-    result = download(url=url, cobalt_api=cobalt, quality=quality, audio_only=args.audio_only, cookies_from_browser=cookies)
+    # Everything worth keeping is written to out_dir, so the raw download can go.
+    with temp_dir() as tmp:
+        result = download(url=url, output_dir=tmp, cobalt_api=cobalt, quality=quality,
+                          audio_only=args.audio_only, cookies_from_browser=cookies)
+        _finish_media(result, url, out_dir, args, config)
 
+
+def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, config: dict) -> None:
+    """Turn a finished download into the files the user asked for."""
     # Gallery/carousel: multiple files
     if isinstance(result, list):
         _run_gallery(result, url, out_dir, args, config)
@@ -593,7 +599,14 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     downloaded_path = Path(info.path)
     uploader = info.uploader
 
-    compressed = process_media(info, downloaded_path, out_dir, args, config, username=uploader)
+    output = Path(args.output) if args.output else None
+    gif_output = None
+    if args.gif and output:
+        # -o names the GIF. The video it is made from is kept next to it.
+        gif_output = output.with_suffix(".gif")
+        output = deduplicate(output.with_suffix(downloaded_path.suffix))
+
+    compressed = process_media(info, url, downloaded_path, out_dir, args, config, username=uploader, output=output)
     if compressed:
         final_path = compressed
         if args.keep:
@@ -601,7 +614,7 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
             shutil.copy2(downloaded_path, keep_path)
             log(f"original kept: {keep_path}")
     else:
-        final_path = Path(args.output) if args.output else make_output_path(url, downloaded_path, out_dir, config, username=uploader)
+        final_path = output or make_output_path(url, downloaded_path, out_dir, config, username=uploader)
         if final_path != downloaded_path:
             shutil.copy2(downloaded_path, final_path)
 
@@ -613,10 +626,13 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
         break
 
     if args.gif:
-        gif_path = final_path.with_suffix(".gif")
+        gif_path = gif_output or final_path.with_suffix(".gif")
         preset_name = args.preset or config.get("default_preset") or None
         max_bytes = resolve_preset(preset_name).max_bytes if preset_name else None
-        gif_info = to_gif(input_path=final_path, output_path=gif_path, fps=args.gif_fps,
+        # ffmpeg cannot write over its own input, which is what a post that
+        # already was a GIF would ask for; start from the download instead.
+        source = downloaded_path if gif_path == final_path else final_path
+        gif_info = to_gif(input_path=source, output_path=gif_path, fps=args.gif_fps,
                           width=args.gif_width, max_bytes=max_bytes)
         print(gif_info.to_json())
         if not args.json:
@@ -642,12 +658,16 @@ def run_batch(batch_file: str, args: argparse.Namespace, config: dict) -> None:
     lines = sys.stdin.read().splitlines() if batch_file == "-" else Path(batch_file).read_text().splitlines()
     urls = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
     log(f"batch: {len(urls)} URLs to process")
+    failed = 0
     for i, url in enumerate(urls, 1):
         log(f"[{i}/{len(urls)}] {url}")
         try:
             run_single(url, args, config)
         except Exception as e:
-            log(f"error processing {url}: {e}")
+            failed += 1
+            log(f"error processing {url}: {_describe_error(e)}")
+    if failed:
+        log(f"warning: {failed} of {len(urls)} URLs failed")
 
 
 # Subcommand dispatch table
@@ -707,7 +727,7 @@ def main() -> None:
             available = ", ".join(profiles.keys()) or "(none defined)"
             log(f"error: profile '{args.profile}' not found. available: {available}")
             sys.exit(1)
-        user_set = _user_set_dests(parser, sys.argv[1:])
+        user_set = _user_set_dests(build_parser(), sys.argv[1:])
         log(f"profile: {args.profile}")
         _apply_profile(args, profiles[args.profile], user_set)
 
@@ -722,6 +742,12 @@ def main() -> None:
         except ValueError as e:
             log(f"error: {e}")
             sys.exit(2)
+
+    try:
+        normalize_quality(args.quality or config.get("default_quality") or "1080")
+    except ValueError as e:
+        log(f"error: {e}")
+        sys.exit(2)
 
     if not args.batch and not args.url:
         parser.print_help()

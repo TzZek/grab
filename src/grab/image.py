@@ -17,13 +17,17 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from grab import MediaInfo, log, vlog
-from grab.util import human_size, sanitize_filename
+from grab.util import header_filename, human_size, sanitize_filename
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif", ".bmp", ".tiff", ".svg"}
 
 # Formats that cannot hold animation; converting an animated input to one of
 # these takes the first frame only (otherwise magick writes out-0.jpg, out-1.jpg, ...).
 _STATIC_ONLY_FORMATS = {"jpg", "jpeg", "png", "bmp", "tiff", "heic"}
+
+# Lossless formats: no quality knob, so they are only resized before giving
+# up on the format.
+_KEEP_FORMATS = {".png", ".bmp", ".tiff"}
 
 # Map content-type values to file extensions for downloads with no path suffix.
 _CT_TO_EXT = {
@@ -120,7 +124,8 @@ def resize_image(
         input_spec += "[0]"
 
     if max_bytes:
-        output_path = _compress_to_size(input_spec, output_path, max_bytes, max_width, max_height)
+        output_path = _compress_to_size(input_spec, output_path, max_bytes, max_width, max_height,
+                                        keep_format=bool(convert_to))
     else:
         cmd = ["magick", input_spec]
         if max_width or max_height:
@@ -151,15 +156,37 @@ def _compress_to_size(
     max_bytes: int,
     max_width: int | None,
     max_height: int | None,
+    keep_format: bool = False,
 ) -> Path:
     """Iteratively reduce quality to hit target file size.
 
     Returns the path actually written, which may differ from output_path:
-    formats without quality control (png, gif, ...) are switched to webp.
+    formats without quality control (png, gif, ...) are switched to webp when
+    they do not fit as they are, unless keep_format is set.
     """
     suffix = output_path.suffix.lower()
     # Only JPEG and WebP support quality control
     supports_quality = suffix in (".jpg", ".jpeg", ".webp")
+
+    if suffix in _KEEP_FORMATS:
+        # A resize alone is often enough, and it keeps the format. Only an
+        # explicit --convert insists on it when the image is still too big.
+        for scale in (100, 75, 50, 25) if keep_format else (100,):
+            cmd = ["magick", str(input_spec)]
+            if max_width or max_height:
+                cmd += ["-resize", f"{max_width or 999999}x{max_height or 999999}>"]
+            if scale != 100:
+                cmd += ["-resize", f"{scale}%"]
+            cmd += ["-strip", str(output_path)]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                raise RuntimeError(f"magick failed: {result.stderr}")
+            if output_path.stat().st_size <= max_bytes:
+                return output_path
+        if keep_format:
+            log("warning: could not reach target size")
+            return output_path
+        output_path.unlink()
 
     if not supports_quality:
         # Convert to webp for size optimization
@@ -221,11 +248,7 @@ def download_image(url: str, output_dir: Path) -> Path:
         filename = Path(url_path).name if url_path else ""
 
         # Override with Content-Disposition if present
-        cd = stream.headers.get("content-disposition", "")
-        if "filename=" in cd:
-            cd_name = cd.split("filename=", 1)[-1].strip().strip('";')
-            if cd_name:
-                filename = cd_name
+        filename = header_filename(stream.headers.get("content-disposition", "")) or filename
 
         if not filename or "." not in filename:
             stem = sanitize_filename(filename or Path(urlparse(url).path).stem or "image",
@@ -254,14 +277,23 @@ def process_image_url(
 ) -> MediaInfo:
     """Download an image URL, optionally convert/resize/compress it.
 
-    If no transformations are requested the downloaded file is returned as-is.
+    If no transformations are requested, or the file already satisfies every
+    limit, it is returned as-is.
     """
     downloaded = download_image(url, output_dir)
     animated = is_animated(downloaded)
 
     needs_processing = bool(convert_to or max_width or max_height or max_bytes)
-    if not needs_processing:
-        info = image_info(downloaded)
+    info = image_info(downloaded) if not convert_to else None
+    if info and needs_processing:
+        needs_processing = bool(
+            (max_width and info["width"] > max_width)
+            or (max_height and info["height"] > max_height)
+            or (max_bytes and downloaded.stat().st_size > max_bytes)
+        )
+        if not needs_processing:
+            log("already within size limit, no compression needed")
+    if info and not needs_processing:
         return MediaInfo(
             path=str(downloaded.resolve()),
             size_bytes=info["size_bytes"],

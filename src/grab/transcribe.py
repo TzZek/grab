@@ -127,11 +127,16 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
     import tempfile
     with tempfile.TemporaryDirectory(prefix="grab_subs_") as tmp:
         tmp_dir = Path(tmp)
-        cmd = [*ytdlp_cmd(), "--write-subs", "--sub-lang", lang,
+        # --no-playlist: with a watch?v=...&list=... URL every video in the
+        # list would write to the same subtitle file, and the first one wins.
+        cmd = [*ytdlp_cmd(), "--no-playlist", "--write-subs", "--sub-lang", lang,
                "--sub-format", "srt", "--skip-download", "-o", str(tmp_dir / "subs"), url]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         except FileNotFoundError:
+            return None
+        except subprocess.TimeoutExpired:
+            log("subtitle lookup timed out, transcribing instead")
             return None
         if result.returncode != 0:
             return None

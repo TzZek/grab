@@ -99,6 +99,11 @@ def _compress_gif(
     duration: float | None,
 ) -> MediaInfo:
     """Iteratively reduce quality to hit target size."""
+    # Work down from the real width: _generate_gif never upscales, so steps
+    # above it would all produce the same size.
+    source_width = probe_file(input_path).width
+    if source_width:
+        width = min(width, source_width)
     attempts = [
         (fps, width),
         (fps, int(width * 0.75)),

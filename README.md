@@ -196,6 +196,13 @@ grab "https://twitter.com/user/status/123" --gif
 # GIF from local file
 grab gif video.mp4 --fps 10 --width 320
 
+# GIF with a name of your choice (the source video is kept next to it)
+grab "https://twitter.com/user/status/123" --gif -o clip.gif
+
+# Best available quality (-q takes max, 1080, 720, ...; for vertical video
+# the number is the width, so 1080 means 1080x1920)
+grab "https://youtube.com/watch?v=xyz" -q max
+
 # Batch download
 grab --batch urls.txt -p discord
 ```
@@ -345,7 +352,8 @@ Each `--vault` run creates two notes in your vault:
 The filename prefix makes the pair easy to tell apart in a long file list, and the
 title part is cut at a word boundary (60 chars by default) so names stay short.
 For titles like `Talk Name | DEF CON 34 | Workshop` only the first segment is kept.
-Configurable:
+If a different source already has a note with the same short name, the new one gets
+a number (`SUM Show Name (2).md`). Configurable:
 
 ```toml
 note_summary_prefix = "SUM"
@@ -609,6 +617,8 @@ grab <url> -p 500KB
 grab <url> -p 1.5GB
 ```
 
+When the target is too small for a watchable video, resolution and audio bitrate are lowered first; if that is still not enough, grab warns and keeps the audio only.
+
 Typos are caught before the download starts, with a did-you-mean suggestion (`-p discrod` suggests `discord`). If a saved file comes out over 10 MB and no preset was in play, grab prints a one-line tip about `-p` so the flag is discoverable when it matters.
 
 ## Modules
@@ -636,7 +646,7 @@ python -m grab.config show                       # show config
 
 ## Cobalt integration
 
-grab automatically spins up a [cobalt](https://github.com/imputnet/cobalt) Docker container when downloading from platforms where yt-dlp needs authentication (Instagram, Twitter/X, TikTok, etc.). The container stops automatically when grab exits.
+grab automatically spins up a [cobalt](https://github.com/imputnet/cobalt) Docker container when downloading from platforms where yt-dlp needs authentication (Instagram, Twitter/X, TikTok, etc.). The container stops automatically when grab exits, unless it was already running (for example from `grab cobalt start`). It only listens on localhost, since it holds your logged-in sessions.
 
 ```bash
 # First time: pull the cobalt image
@@ -721,3 +731,9 @@ This project is not affiliated with cobalt.
 ## License
 
 MIT
+
+## Tests
+
+```bash
+uv run python -m unittest discover -s tests    # offline; needs ffmpeg and ImageMagick
+```

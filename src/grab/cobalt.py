@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -314,6 +315,17 @@ def build_netscape_cookies(service: str, domain: str | None = None) -> str | Non
     return "\n".join(lines) + "\n"
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a file only the current user can read.
+
+    Truncates in place rather than replacing the file, because the container
+    has this exact inode bind-mounted.
+    """
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(text)
+
+
 def sync_cookies(browser: str) -> bool:
     """Extract browser cookies and write to cookies.json for cobalt."""
     cookies = extract_cookies(browser)
@@ -322,7 +334,7 @@ def sync_cookies(browser: str) -> bool:
         return False
 
     COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    COOKIES_PATH.write_text(json.dumps(cookies, indent=2))
+    _write_private(COOKIES_PATH, json.dumps(cookies, indent=2))
     services = ", ".join(cookies.keys())
     log(f"synced cookies for: {services}")
     return True
@@ -374,10 +386,17 @@ def start(cookies_from_browser: str = "") -> str:
     cmd = [
         "docker", "run", "-d",
         "--name", CONTAINER_NAME,
-        "-p", f"{PORT}:9000",
+        # Localhost only: it holds logged-in sessions, and Docker publishes
+        # ports past the host firewall.
+        "-p", f"127.0.0.1:{PORT}:9000",
         "-e", f"API_URL={API_URL}",
     ]
     if COOKIES_PATH.exists():
+        # Tighten files written by older versions or by hand. The container
+        # runs as this user, so it can still read a 0600 file.
+        COOKIES_PATH.chmod(0o600)
+        if hasattr(os, "getuid"):
+            cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
         cmd += ["-v", f"{COOKIES_PATH}:/cookies.json:ro", "-e", "COOKIE_PATH=/cookies.json"]
         log("mounting platform cookies")
     cmd.append(IMAGE)
@@ -410,8 +429,14 @@ def stop() -> None:
 
 
 def ensure_running(cookies_from_browser: str = "") -> str:
-    """Start cobalt if not running. Registers auto-shutdown on process exit."""
+    """Start cobalt if not running. Registers auto-shutdown on process exit.
+
+    A container that was already up belongs to the user (`grab cobalt start`)
+    or to another grab process, so it is left running.
+    """
     global _auto_started
+    if is_running():
+        return API_URL
     api_url = start(cookies_from_browser)
     if not _auto_started:
         _auto_started = True

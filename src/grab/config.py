@@ -7,6 +7,7 @@ Run directly: python -m grab.config show
 
 from __future__ import annotations
 
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -84,6 +85,33 @@ def load() -> dict:
     return config
 
 
+def output_subdir(config: dict, subfolder: str | None = None) -> Path:
+    """output_dir, plus the per-type subfolder unless organize_by_type is off."""
+    d = Path(config["output_dir"])
+    if subfolder and str(config.get("organize_by_type", "true")).lower() != "false":
+        d = d / subfolder
+    return d
+
+
+def default_output_dir(subfolder: str) -> Path:
+    """Where the standalone subcommands save when no directory is given."""
+    return output_subdir(load(), subfolder)
+
+
+def _toml_value(value: object) -> str:
+    """Render a value as TOML. JSON's string escapes are a subset of TOML's."""
+    if isinstance(value, (bool, int, float)):
+        return str(value).lower()
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _toml_key(key: str) -> str:
+    bare = key.isascii() and key.replace("-", "").replace("_", "").isalnum()
+    return key if bare else _toml_value(key)
+
+
 def load_profiles() -> dict:
     """Load the [profiles.*] table from the config file.
 
@@ -102,26 +130,15 @@ def save(config: dict) -> None:
     for key, value in config.items():
         if isinstance(value, dict):
             continue  # nested tables are emitted at the bottom
-        if isinstance(value, bool):
-            lines.append(f"{key} = {'true' if value else 'false'}")
-        elif isinstance(value, int):
-            lines.append(f"{key} = {value}")
-        else:
-            lines.append(f'{key} = "{value}"')
+        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     # Preserve [profiles] tables verbatim (we don't manage them via 'config set')
     profiles = load_profiles()
     for name, entries in profiles.items():
         if not isinstance(entries, dict):
             continue
         lines.append("")
-        lines.append(f"[profiles.{name}]")
-        for k, v in entries.items():
-            if isinstance(v, bool):
-                lines.append(f"{k} = {'true' if v else 'false'}")
-            elif isinstance(v, int):
-                lines.append(f"{k} = {v}")
-            else:
-                lines.append(f'{k} = "{v}"')
+        lines.append(f"[profiles.{_toml_key(name)}]")
+        lines += [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in entries.items()]
     CONFIG_FILE.write_text("\n".join(lines) + "\n")
 
 

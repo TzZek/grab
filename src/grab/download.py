@@ -20,7 +20,7 @@ import httpx
 from grab import MediaInfo, log, vlog
 from grab.image import IMAGE_EXTENSIONS
 from grab.probe import probe
-from grab.util import human_size, ytdlp_cmd
+from grab.util import header_filename, human_size, ytdlp_cmd
 
 # Instagram stories and highlights. yt-dlp handles these but needs a logged-in
 # session; cobalt has no reliable support, so we bypass it for these URLs.
@@ -118,6 +118,59 @@ def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
     return None
 
 
+def normalize_quality(quality: str | int) -> str:
+    """Normalize a quality setting to 'max' or a bare number of lines.
+
+    Accepts 1080, "1080", "1080p", and "max". Config files and profiles are
+    hand-written TOML, so integers are expected here too.
+    """
+    q = str(quality).strip().lower()
+    if q == "max":
+        return q
+    q = q.removesuffix("p")
+    if not q.isdigit() or int(q) == 0:
+        raise ValueError(f"Unknown quality '{quality}'. Use max or a height like 1080, 720, 480.")
+    return q
+
+
+def _fetch_cobalt_file(dl_url: str, output_dir: Path, default_stem: str, default_ext: str,
+                       stem_suffix: str = "", reject_images: bool = False) -> Path | None:
+    """Stream one file cobalt pointed us at. Returns None when it is unusable.
+
+    An error status, a dropped connection, or an empty body all mean "no
+    file", so the caller can fall back instead of saving an error page as
+    if it were the video.
+    """
+    out_path = None
+    try:
+        with httpx.stream("GET", dl_url, follow_redirects=True, timeout=300) as stream:
+            if stream.status_code >= 400:
+                log(f"cobalt download failed: HTTP {stream.status_code}")
+                return None
+            # Try to get extension from content-type or URL
+            ct = stream.headers.get("content-type", "")
+            ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or default_ext
+            if reject_images and (ct.lower().startswith("image/") or ext.lower() in IMAGE_EXTENSIONS):
+                log("cobalt returned a Reel cover instead of video")
+                return None
+            # Use Content-Disposition filename if available (often has username/title)
+            stem = _stem_from_header(stream.headers.get("content-disposition", "")) or default_stem
+            # Not with_suffix(): titles contain dots ("Dr. Smith v1.5 interview").
+            out_path = output_dir / f"{stem}{stem_suffix}{ext}"
+            with open(out_path, "wb") as f:
+                f.writelines(stream.iter_bytes(chunk_size=65536))
+    except httpx.HTTPError as e:
+        log(f"cobalt download failed: {e}")
+        if out_path:
+            out_path.unlink(missing_ok=True)
+        return None
+    if out_path.stat().st_size == 0:
+        log("cobalt download failed: empty file")
+        out_path.unlink()
+        return None
+    return out_path
+
+
 def download_cobalt(
     url: str,
     api_url: str,
@@ -129,7 +182,7 @@ def download_cobalt(
     body = {
         "url": url,
         "downloadMode": "audio" if audio_only else "auto",
-        "videoQuality": quality.rstrip("p"),
+        "videoQuality": normalize_quality(quality),
         "filenameStyle": "basic",
     }
 
@@ -168,29 +221,15 @@ def download_cobalt(
         return None
 
     log("downloading via cobalt...")
-    out_path = output_dir / "cobalt_download"
-    with httpx.stream("GET", dl_url, follow_redirects=True, timeout=300) as stream:
-        # Try to get extension from content-type or URL
-        ct = stream.headers.get("content-type", "")
-        ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or ".mp4"
-        # Instagram sometimes serves only the Reel cover to cobalt.
-        if is_instagram_reel(url) and (ct.lower().startswith("image/") or ext.lower() in IMAGE_EXTENSIONS):
-            log("cobalt returned a Reel cover instead of video")
-            return None
-        # Use Content-Disposition filename if available (often has username/title)
-        cd_name = _name_from_content_disposition(stream.headers.get("content-disposition", ""))
-        if cd_name:
-            stem = Path(cd_name).stem
-            out_path = output_dir / stem
-        out_path = out_path.with_suffix(ext)
-        with open(out_path, "wb") as f:
-            f.writelines(stream.iter_bytes(chunk_size=65536))
-
-    return out_path
+    # Instagram sometimes serves only the Reel cover to cobalt.
+    return _fetch_cobalt_file(dl_url, output_dir, "cobalt_download", ".mp4",
+                              reject_images=is_instagram_reel(url))
 
 
-def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
-    """Download all items from a cobalt picker response (gallery/carousel)."""
+def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path] | None:
+    """Download all items from a cobalt picker response (gallery/carousel).
+
+    Returns None when nothing could be fetched, so the caller falls back."""
     paths = []
     log(f"downloading {len(picker)} items via cobalt...")
     for i, item in enumerate(picker):
@@ -200,20 +239,13 @@ def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path]:
         # cobalt picker item types: "photo", "video", "gif"
         item_type = item.get("type", "")
         default_ext = {"photo": ".jpg", "gif": ".gif"}.get(item_type, ".mp4")
-        out_path = output_dir / f"cobalt_download_{i}"
-        with httpx.stream("GET", dl_url, follow_redirects=True, timeout=300) as stream:
-            ct = stream.headers.get("content-type", "")
-            ext = _ext_from_content_type(ct) or _ext_from_url(dl_url) or default_ext
-            cd_name = _name_from_content_disposition(stream.headers.get("content-disposition", ""))
-            if cd_name:
-                stem = Path(cd_name).stem
-                out_path = output_dir / f"{stem}_{i}"
-            out_path = out_path.with_suffix(ext)
-            with open(out_path, "wb") as f:
-                f.writelines(stream.iter_bytes(chunk_size=65536))
+        out_path = _fetch_cobalt_file(dl_url, output_dir, "cobalt_download", default_ext, stem_suffix=f"_{i}")
+        if out_path is None:
+            log(f"warning: item {i+1}/{len(picker)} could not be downloaded, skipping it")
+            continue
         paths.append(out_path)
         log(f"  [{i+1}/{len(picker)}] {out_path.name}")
-    return paths
+    return paths or None
 
 
 def _service_for_url(url: str) -> str | None:
@@ -238,7 +270,8 @@ def _service_for_url(url: str) -> str | None:
 
 # Cookie domains that don't follow the .{service}.com convention
 # build_netscape_cookies defaults to.
-_SERVICE_COOKIE_DOMAINS = {"twitch": ".twitch.tv"}
+# Twitter's API lives on api.x.com; .twitter.com cookies are never sent there.
+_SERVICE_COOKIE_DOMAINS = {"twitch": ".twitch.tv", "twitter": ".x.com"}
 
 
 def _ytdlp_cookie_args(url: str, cookies_from_browser: str) -> tuple[list[str], str | None]:
@@ -481,10 +514,12 @@ def download_ytdlp(
         # tens of GB as video vs hundreds of MB as audio.
         cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]
     else:
-        cmd += [
-            "-f", f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best",
-            "--merge-output-format", "mp4",
-        ]
+        cmd += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+        # "res" is the smaller dimension, so 1080 means 1080x1920 for vertical
+        # video. A height<=1080 filter would drop those to 608x1080.
+        quality = normalize_quality(quality)
+        if quality != "max":
+            cmd += ["-S", f"res:{quality}"]
 
     log("downloading via yt-dlp...")
 
@@ -679,17 +714,16 @@ def _ext_from_content_type(ct: str) -> str | None:
     return None
 
 
-def _name_from_content_disposition(header: str) -> str | None:
-    """Extract filename from Content-Disposition header."""
-    if not header:
-        return None
-    # Try filename*= (RFC 5987) first, then filename=
-    for pattern in [r"filename\*=(?:UTF-8''|utf-8'')(.+?)(?:;|$)", r'filename="?([^";]+)"?']:
-        m = re.search(pattern, header, re.IGNORECASE)
-        if m:
-            from urllib.parse import unquote
-            return unquote(m.group(1).strip())
-    return None
+def _stem_from_header(header: str) -> str | None:
+    """Filename without its media extension, from a Content-Disposition header.
+
+    Only a real extension is removed, so "Talk v1.5" keeps its ".5".
+    """
+    from grab.detect import MEDIA_EXTENSIONS
+    name = header_filename(header)
+    if name and Path(name).suffix.lower() in MEDIA_EXTENSIONS | IMAGE_EXTENSIONS:
+        name = Path(name).stem
+    return name
 
 
 def _ext_from_url(url: str) -> str | None:

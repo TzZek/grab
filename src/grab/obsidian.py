@@ -8,6 +8,7 @@ Run directly: python -m grab.obsidian --help
 
 from __future__ import annotations
 
+import glob
 import json
 import re
 from pathlib import Path
@@ -128,7 +129,53 @@ def _original_title(meta: dict, title: str) -> str:
 _GRAB_NOTE_TYPES = ("video-note", "pdf-note", "article-note", "podcast-note")
 
 
-def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path) -> None:
+def _read_head(path: Path) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(4000)
+    except OSError:
+        return ""
+
+
+def _has_source(head: str, url: str) -> bool:
+    return f"source: {_yq(url)}\n" in head
+
+
+def _claim_path(dest_dir: Path, stem: str, url: str, taken: Path | None = None) -> Path:
+    """Pick a note path that does not belong to anything else.
+
+    Shortened titles collide ("Show | Episode 1" and "Show | Episode 2" are
+    both "Show"), so an existing file is only reused when it is grab's note
+    for this same source. Otherwise the name gets a number.
+    """
+    n = 1
+    while True:
+        path = dest_dir / (f"{stem}.md" if n == 1 else f"{stem} ({n}).md")
+        if path != taken:
+            if not path.exists():
+                return path
+            head = _read_head(path)
+            if _has_source(head, url) and any(f"type: {t}\n" in head for t in (*_GRAB_NOTE_TYPES, "transcript")):
+                return path
+        n += 1
+
+
+def _remove_linked_transcript(vault_path: Path, head: str, url: str) -> None:
+    """Delete the transcript a summary note links to, if grab wrote it for url.
+
+    Notes from older versions of grab may have an empty source.
+    """
+    link = re.search(r"\*\*Full transcript:\*\* \[\[(.+?)\]\]", head)
+    if not link:
+        return
+    for path in list(vault_path.rglob(f"{glob.escape(link.group(1))}.md")):
+        t_head = _read_head(path)
+        if "type: transcript\n" in t_head and (_has_source(t_head, url) or _has_source(t_head, "")):
+            path.unlink(missing_ok=True)
+
+
+def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path,
+                        new_transcript: bool = True) -> None:
     """Delete an earlier grab note for the same source URL.
 
     A note's filename comes from its title, and a generated title can differ
@@ -138,20 +185,14 @@ def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path) 
     """
     if not url or not dest_dir.is_dir():
         return
-    needle = f"source: {_yq(url)}"
-    for path in dest_dir.glob("*.md"):
+    for path in list(dest_dir.glob("*.md")):
+        head = _read_head(path)
+        if not _has_source(head, url) or not any(f"type: {t}\n" in head for t in _GRAB_NOTE_TYPES):
+            continue
+        if new_transcript or path != keep:
+            _remove_linked_transcript(vault_path, head, url)
         if path == keep:
-            continue
-        try:
-            head = path.read_text()[:4000]
-        except OSError:
-            continue
-        if needle not in head or not any(f"type: {t}\n" in head for t in _GRAB_NOTE_TYPES):
-            continue
-        link = re.search(r"\*\*Full transcript:\*\* \[\[(.+?)\]\]", head)
-        if link:
-            for t_path in vault_path.rglob(f"{link.group(1)}.md"):
-                t_path.unlink(missing_ok=True)
+            continue  # about to be overwritten in place
         path.unlink(missing_ok=True)
         log(f"replaced earlier note for this source: {path.name}")
 
@@ -164,11 +205,15 @@ def write_transcript(
     meta: dict | None = None,
     prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
     title_max: int = DEFAULT_TITLE_MAX,
+    taken: Path | None = None,
 ) -> Path:
-    """Write the full transcript as a vault note. Returns the note path."""
+    """Write the full transcript as a vault note. Returns the note path.
+
+    taken: a path reserved for the summary note, not to be used here.
+    """
     meta, title = _resolve_meta(media_path, meta)
-    url = meta.get("webpage_url") or meta.get("original_url") or ""
-    author = meta.get("channel") or meta.get("uploader") or ""
+    url = meta.get("webpage_url") or meta.get("original_url") or meta.get("source") or ""
+    author = meta.get("channel") or meta.get("uploader") or meta.get("author") or ""
 
     fm = ["---", "tags:", "  - transcript", "type: transcript",
           f"title: {_yq(title)}", f"author: {_yq(author)}", f"source: {_yq(url)}"]
@@ -182,7 +227,7 @@ def write_transcript(
 
     dest_dir = vault_path / folder
     dest_dir.mkdir(parents=True, exist_ok=True)
-    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
+    note_path = _claim_path(dest_dir, note_name(title, prefix, title_max), url, taken=taken)
     note_path.write_text(content)
     return note_path
 
@@ -247,7 +292,7 @@ def write_note(
         date = meta.get("date") or ""
         sitename = meta.get("sitename") or ""
         fm_lines.append(f'date: "{date}"')
-        fm_lines.append(f'site: "{sitename}"')
+        fm_lines.append(f'site: {_yq(sitename)}')
         pdf_path = meta.get("pdf_path") or ""
         if pdf_path:
             fm_lines.append(f'pdf: "{pdf_path}"')
@@ -255,8 +300,8 @@ def write_note(
         date = meta.get("date") or ""
         show = meta.get("show") or ""
         duration = meta.get("duration") or ""
-        fm_lines.append(f'date: "{date}"')
-        fm_lines.append(f'show: "{show}"')
+        fm_lines.append(f'date: {_yq(date)}')
+        fm_lines.append(f'show: {_yq(show)}')
         fm_lines.append(f'duration: "{duration}"')
     else:
         upload_date = meta.get("upload_date") or ""
@@ -271,16 +316,17 @@ def write_note(
 
     dest_dir = vault_path / folder
     dest_dir.mkdir(parents=True, exist_ok=True)
-    note_path = dest_dir / f"{note_name(title, prefix, title_max)}.md"
+    note_path = _claim_path(dest_dir, note_name(title, prefix, title_max), url)
     # Before the transcript is written: the old pair may share its name.
-    _remove_stale_notes(vault_path, dest_dir, url, keep=note_path)
+    _remove_stale_notes(vault_path, dest_dir, url, keep=note_path, new_transcript=bool(transcript))
 
     # Write transcript companion note if provided
     transcript_link = ""
     if transcript:
         t_path = write_transcript(transcript, vault_path, transcript_folder or folder,
                                   media_path, meta,
-                                  prefix=transcript_prefix, title_max=title_max)
+                                  prefix=transcript_prefix, title_max=title_max,
+                                  taken=note_path)
         transcript_link = f"\n**Full transcript:** [[{t_path.stem}]]\n"
 
     # Build info callout

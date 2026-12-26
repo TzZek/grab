@@ -239,8 +239,9 @@ class GrabApp(App):
                 yield Input(placeholder=f"directory (default: {self._config.get('output_dir', '')})", id="dir", classes="path")
                 yield Input(placeholder="exact file name (optional)", id="output", classes="path")
 
-        yield Static("", id="selected")
-        yield Static("", id="preview")
+        # Both echo user input, where "[...]" is text and not markup.
+        yield Static("", id="selected", markup=False)
+        yield Static("", id="preview", markup=False)
         with Horizontal(id="buttons"):
             yield Button("▶ Run  ctrl+r", id="run", variant="success")
             yield Button("Copy command  ctrl+y", id="copy")

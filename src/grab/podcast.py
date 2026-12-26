@@ -31,6 +31,9 @@ class PodcastInfo:
     duration: str
     description: str
     date: str
+    # Page or audio URL of this one episode. Differs from url when that is a
+    # feed, which points at whatever episode is newest today.
+    episode_url: str = ""
 
     def to_dict(self) -> dict:
         data = {k: v for k, v in asdict(self).items() if v}
@@ -40,25 +43,32 @@ class PodcastInfo:
         return json.dumps(self.to_dict(), indent=2)
 
 
-def _resolve_apple_podcast(url: str) -> dict:
-    """Resolve Apple Podcasts URL to episode metadata via iTunes API."""
+def _resolve_apple_podcast(url: str) -> dict | None:
+    """Resolve Apple Podcasts URL to episode metadata via iTunes API.
+
+    Returns None when the episode is too old for the API to list.
+    """
     # Extract episode ID from URL like /id123456789?i=987654321
     match = re.search(r"[?&]i=(\d+)", url)
     if not match:
         raise RuntimeError(f"Cannot extract episode ID from Apple Podcasts URL: {url}")
     episode_id = match.group(1)
 
+    show = re.search(r"/id(\d+)", url)
+    if not show:
+        raise RuntimeError(f"Cannot extract show ID from Apple Podcasts URL: {url}")
+
     log("resolving apple podcast episode...")
-    resp = httpx.get(f"https://itunes.apple.com/lookup?id={episode_id}&entity=podcastEpisode",
-                     timeout=15, headers=_HEADERS)
+    # The API finds nothing when given an episode ID; it only lists a show's
+    # episodes, newest first and 200 at most.
+    resp = httpx.get("https://itunes.apple.com/lookup",
+                     params={"id": show.group(1), "entity": "podcastEpisode", "limit": 200},
+                     timeout=30, headers=_HEADERS)
     resp.raise_for_status()
-    data = resp.json()
-
-    results = data.get("results", [])
-    if not results:
-        raise RuntimeError(f"Apple Podcasts episode not found: {episode_id}")
-
-    ep = results[0]
+    ep = next((r for r in resp.json().get("results", [])
+               if str(r.get("trackId")) == episode_id and r.get("episodeUrl")), None)
+    if ep is None:
+        return None
     return {
         "title": ep.get("trackName", ""),
         "show": ep.get("collectionName", ""),
@@ -93,7 +103,12 @@ def _parse_rss_feed(url: str) -> list[dict]:
             "duration": duration,
             "description": item.findtext("description", ""),
             "date": item.findtext("pubDate", ""),
+            "link": (item.findtext("link") or "").strip(),
         })
+    # Some feeds give every item the show's homepage; that identifies nothing.
+    links = [ep["link"] for ep in episodes]
+    for ep in episodes:
+        ep["episode_url"] = ep["link"] if ep["link"] and links.count(ep["link"]) == 1 else ep["audio_url"]
     return episodes
 
 
@@ -110,9 +125,15 @@ def _download_audio(audio_url: str, output_dir: Path, filename: str = "") -> Pat
     out_path = output_dir / filename
     log(f"downloading audio: {filename}")
 
+    part_path = output_dir / f"{filename}.part"
     with httpx.stream("GET", audio_url, follow_redirects=True, timeout=120, headers=_HEADERS) as stream:
-        with open(out_path, "wb") as f:
+        stream.raise_for_status()
+        ct = stream.headers.get("content-type", "").lower()
+        if ct.startswith("text/html"):
+            raise RuntimeError(f"expected audio but got a web page from {audio_url}")
+        with open(part_path, "wb") as f:
             f.writelines(stream.iter_bytes(chunk_size=65536))
+    part_path.replace(out_path)
 
     log(f"downloaded: {out_path.name} ({out_path.stat().st_size / 1024:.0f} KB)")
     return out_path
@@ -124,19 +145,39 @@ def _download_via_ytdlp(url: str, output_dir: Path) -> Path:
 
     log("downloading via yt-dlp...")
     output_dir.mkdir(parents=True, exist_ok=True)
-    template = str(output_dir / "%(title)s.%(ext)s")
+    template = str(output_dir / "%(title).80s.%(ext)s")
 
-    cmd = [*ytdlp_cmd(), "-x", "--audio-format", "mp3", "--write-info-json",
+    # One episode, even when the URL is a whole show. yt-dlp prints the final
+    # path itself: the folder is shared with earlier episodes, so guessing by
+    # modification time can pick the wrong one.
+    cmd = [*ytdlp_cmd(), "--no-playlist", "--playlist-items", "1",
+           "-x", "--audio-format", "mp3", "--write-info-json",
+           "--no-simulate", "--print", "after_move:filepath",
            "-o", template, url]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"yt-dlp failed: {result.stderr.strip()}")
 
-    # Find the downloaded file
-    for f in sorted(output_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-        if f.suffix in (".mp3", ".m4a", ".opus", ".ogg", ".wav"):
-            return f
+    lines = result.stdout.strip().splitlines()
+    if lines and Path(lines[-1]).is_file():
+        return Path(lines[-1])
     raise RuntimeError("yt-dlp produced no audio file")
+
+
+def _sidecar_meta(audio_path: Path) -> dict | None:
+    """Metadata from the .info.json yt-dlp wrote next to this audio file."""
+    try:
+        data = json.loads(audio_path.with_suffix(".info.json").read_text())
+    except (ValueError, OSError):
+        return None
+    return {
+        "title": data.get("title") or "",
+        "show": data.get("series") or data.get("album") or data.get("channel") or "",
+        "duration": data.get("duration") or 0,
+        "description": data.get("description") or "",
+        "date": data.get("upload_date") or "",
+        "episode_url": data.get("webpage_url") or "",
+    }
 
 
 def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
@@ -149,26 +190,13 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
 
     if domain == "podcasts.apple.com":
         meta = _resolve_apple_podcast(url)
-        if meta.get("audio_url"):
+        if meta:
             safe = sanitize_filename(meta["title"], fallback="episode")
             audio_path = _download_audio(meta["audio_url"], output_dir, f"{safe}.mp3")
-
-    elif domain == "open.spotify.com":
-        audio_path = _download_via_ytdlp(url, output_dir)
-        # Try to get metadata from info.json
-        for f in output_dir.glob("*.info.json"):
-            try:
-                data = json.loads(f.read_text())
-                meta = {
-                    "title": data.get("title", ""),
-                    "show": data.get("series", data.get("album", "")),
-                    "duration": data.get("duration", 0),
-                    "description": data.get("description", ""),
-                    "date": data.get("upload_date", ""),
-                }
-            except (json.JSONDecodeError, OSError):
-                pass
-            break
+        else:
+            # Older than the API's 200 most recent; yt-dlp reads the page.
+            audio_path = _download_via_ytdlp(url, output_dir)
+            meta = _sidecar_meta(audio_path)
 
     elif any(p in url.lower() for p in ("/feed", "/rss", ".rss", ".xml", "/atom")):
         episodes = _parse_rss_feed(url)
@@ -182,21 +210,9 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
             audio_path = _download_audio(ep["audio_url"], output_dir, f"{safe}.mp3")
 
     else:
-        # Try yt-dlp as fallback
+        # Spotify and everything else: let yt-dlp try
         audio_path = _download_via_ytdlp(url, output_dir)
-        for f in output_dir.glob("*.info.json"):
-            try:
-                data = json.loads(f.read_text())
-                meta = {
-                    "title": data.get("title", ""),
-                    "show": data.get("series", data.get("channel", "")),
-                    "duration": data.get("duration", 0),
-                    "description": data.get("description", ""),
-                    "date": data.get("upload_date", ""),
-                }
-            except (json.JSONDecodeError, OSError):
-                pass
-            break
+        meta = _sidecar_meta(audio_path)
 
     if meta is None:
         meta = {"title": "", "show": "", "duration": 0, "description": "", "date": ""}
@@ -209,6 +225,7 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
         duration=format_duration(meta.get("duration", 0)),
         description=meta.get("description", ""),
         date=meta.get("date", ""),
+        episode_url=meta.get("episode_url") or url,
     )
 
 
@@ -221,16 +238,12 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(prog="grab-podcast", description="Download podcast episodes")
     parser.add_argument("url", help="Podcast episode URL or RSS feed URL")
-    parser.add_argument("--output-dir", "-d", help="Output directory")
+    parser.add_argument("--output-dir", "-d", help="Output directory (default: output_dir from config)")
     args = parser.parse_args()
 
-    if args.output_dir:
-        out_dir = Path(args.output_dir)
-        info = process_podcast(args.url, out_dir)
-    else:
-        from grab.util import temp_dir
-        with temp_dir("grab_podcast_") as d:
-            info = process_podcast(args.url, d)
+    from grab.config import default_output_dir
+    out_dir = Path(args.output_dir) if args.output_dir else default_output_dir("podcasts")
+    info = process_podcast(args.url, out_dir)
     print(info.to_json())
 
 

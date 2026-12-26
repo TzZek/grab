@@ -7,13 +7,47 @@ Outputs JSON to stdout with the compressed file path and metadata.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from grab import MediaInfo, log
 from grab.presets import Preset, resolve_preset
 from grab.probe import probe
 from grab.util import human_size
+
+
+# Below this a video stream is not worth having; the budget goes to audio.
+_MIN_VIDEO_KBPS = 40
+_MIN_AUDIO_KBPS = 32
+_FLOOR_AUDIO_KBPS = 16
+
+# x264 cannot reach very low bitrates at full size (it runs out of quantizer
+# range and overshoots), so cap the smaller dimension: (below kbps, pixels).
+_LOW_BITRATE_SIZES = ((100, 240), (250, 360), (500, 480))
+
+_AUDIO_CODECS = {".mp3": "libmp3lame", ".ogg": "libopus", ".opus": "libopus"}
+
+
+def _plan_bitrates(total_kbps: float, audio_kbps: int, has_video: bool, has_audio: bool) -> tuple[int, int]:
+    """Split a bitrate budget into (video, audio) kbps. 0 means no stream."""
+    if not has_audio:
+        return max(_MIN_VIDEO_KBPS, int(total_kbps)), 0
+    if has_video:
+        # Audio gives way first: at most a third of a tight budget.
+        audio = min(audio_kbps, max(_MIN_AUDIO_KBPS, int(total_kbps / 3)))
+        video = int(total_kbps - audio)
+        if video >= _MIN_VIDEO_KBPS:
+            return video, audio
+    return 0, max(_FLOOR_AUDIO_KBPS, min(audio_kbps, int(total_kbps)))
+
+
+def _audio_args(output_path: Path, kbps: int) -> list[str]:
+    args = ["-c:a", _AUDIO_CODECS.get(output_path.suffix.lower(), "aac"), "-b:a", f"{kbps}k"]
+    if kbps < 48:
+        args += ["-ac", "1", "-ar", "24000"]
+    return args
 
 
 def compress(
@@ -64,58 +98,70 @@ def compress(
     if not duration or duration <= 0:
         raise ValueError("Cannot compress: unable to determine duration")
 
-    # Calculate target video bitrate
-    # Budget: total bits - audio bits - 10% overhead margin for container/VBR variance
-    total_bits = target_bytes * 8 * 0.90
-    audio_bits = audio_kbps * 1000 * duration
-    video_bits = total_bits - audio_bits
+    has_video = info.media_type != "audio" and info.codec is not None
+    has_audio = info.audio_codec is not None
 
-    if video_bits <= 0:
-        log("target too small for video+audio, producing audio-only")
-        _run_ffmpeg([
-            "-i", str(input_path),
-            "-vn", "-c:a", "aac", "-b:a", f"{audio_kbps}k",
-            str(output_path),
-        ])
-        return probe(output_path)
+    # Total budget in kbps, less 10% for container overhead and VBR variance.
+    total_kbps = target_bytes * 8 * 0.90 / duration / 1000
 
-    video_kbps = max(50, int(video_bits / duration / 1000))
+    # Encoders treat the bitrate as a request. Check the result and tighten
+    # the budget by however much it overshot.
+    for attempt in range(3):
+        video_kbps, out_audio_kbps = _plan_bitrates(total_kbps, audio_kbps, has_video, has_audio)
+        if video_kbps:
+            log(f"compressing: {video_kbps}k video, {out_audio_kbps}k audio, {duration:.0f}s")
+            _encode_video(input_path, output_path, video_kbps, out_audio_kbps, max_w, max_h)
+        else:
+            if has_video and attempt == 0:
+                log(f"warning: {human_size(target_bytes)} is too small for {duration / 60:.0f} minutes of video, "
+                    "keeping audio only")
+            log(f"compressing: {out_audio_kbps}k audio, {duration:.0f}s")
+            _run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-vn",
+                         *_audio_args(output_path, out_audio_kbps), str(output_path)])
+        size = output_path.stat().st_size
+        if size <= target_bytes:
+            break
+        log(f"result is {human_size(size)}, over the {human_size(target_bytes)} target")
+        total_kbps *= target_bytes / size * 0.95
 
+    result = probe(output_path)
+    if result.size_bytes > target_bytes:
+        log(f"warning: could not reach the target size: {human_size(result.size_bytes)} "
+            f"(target: {human_size(target_bytes)})")
+    else:
+        log(f"compressed: {human_size(result.size_bytes)} (target: {human_size(target_bytes)})")
+    return result
+
+
+def _encode_video(input_path: Path, output_path: Path, video_kbps: int, audio_kbps: int,
+                  max_w: int, max_h: int) -> None:
+    """Two-pass x264 encode at the given bitrates."""
     scale_filter = (
         f"scale='min({max_w},iw)':'min({max_h},ih)'"
         f":force_original_aspect_ratio=decrease"
         f":force_divisible_by=2"
     )
+    cap = next((px for limit, px in _LOW_BITRATE_SIZES if video_kbps < limit), None)
+    if cap:
+        # -2 keeps the aspect ratio for whichever side is longer.
+        scale_filter += (f",scale='if(gt(iw,ih),-2,min({cap},iw))'"
+                         f":'if(gt(iw,ih),min({cap},ih),-2)'")
 
-    log(f"compressing: {video_kbps}k video, {audio_kbps}k audio, {duration:.0f}s")
-
-    common = [
-        "-i", str(input_path),
-        "-c:v", "libx264",
-        "-b:v", f"{video_kbps}k",
-        "-preset", "medium",
-        "-pix_fmt", "yuv420p",
-        "-vf", scale_filter,
-    ]
-
-    # Pass 1
-    _run_ffmpeg([*common, "-pass", "1", "-an", "-f", "null", "/dev/null"])
-
-    # Pass 2
-    _run_ffmpeg([
-        *common,
-        "-pass", "2",
-        "-c:a", "aac", "-b:a", f"{audio_kbps}k",
-        str(output_path),
-    ])
-
-    # Clean up two-pass logs
-    for f in Path(".").glob("ffmpeg2pass-*"):
-        f.unlink(missing_ok=True)
-
-    result = probe(output_path)
-    log(f"compressed: {human_size(result.size_bytes)} (target: {human_size(target_bytes)})")
-    return result
+    # The pass logs go in a private folder: in the working directory they
+    # collide between concurrent runs and need the directory to be writable.
+    with tempfile.TemporaryDirectory(prefix="grab_x264_") as tmp:
+        common = [
+            "-i", str(input_path),
+            "-c:v", "libx264",
+            "-b:v", f"{video_kbps}k",
+            "-preset", "medium",
+            "-pix_fmt", "yuv420p",
+            "-vf", scale_filter,
+            "-passlogfile", str(Path(tmp) / "pass"),
+        ]
+        _run_ffmpeg([*common, "-pass", "1", "-an", "-f", "null", os.devnull])
+        audio = _audio_args(output_path, audio_kbps) if audio_kbps else ["-an"]
+        _run_ffmpeg([*common, "-pass", "2", *audio, str(output_path)])
 
 
 def _run_ffmpeg(args: list[str]) -> None:

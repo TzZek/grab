@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log
-from grab.util import add_folder_paths
+from grab.util import add_folder_paths, header_filename
 
 
 @dataclass
@@ -73,23 +73,26 @@ def download_pdf(url: str, output_dir: Path) -> Path:
 
     log("downloading pdf...")
     with httpx.stream("GET", url, follow_redirects=True, timeout=120) as stream:
+        stream.raise_for_status()
         # Override filename from Content-Disposition if available
-        cd = stream.headers.get("content-disposition", "")
-        if "filename=" in cd:
-            fn = cd.split("filename=")[-1].strip('" ')
-            if fn:
-                filename = fn
+        filename = header_filename(stream.headers.get("content-disposition", "")) or filename
+        if not filename.lower().endswith(".pdf"):
+            filename += ".pdf"
 
+        # Written under a temporary name until it is known to be a PDF, so a
+        # bad response cannot destroy a good file from an earlier run.
         out_path = output_dir / filename
-        with open(out_path, "wb") as f:
+        part_path = output_dir / f"{filename}.part"
+        with open(part_path, "wb") as f:
             f.writelines(stream.iter_bytes(chunk_size=65536))
 
     # Validate the download is actually a PDF
-    with open(out_path, "rb") as f:
+    with open(part_path, "rb") as f:
         header = f.read(5)
     if header != b"%PDF-":
-        out_path.unlink(missing_ok=True)
+        part_path.unlink(missing_ok=True)
         raise RuntimeError(f"downloaded file is not a PDF (got HTML or error page from {url})")
+    part_path.replace(out_path)
 
     log(f"downloaded: {out_path.name} ({out_path.stat().st_size / 1024:.0f} KB)")
     return out_path
@@ -141,6 +144,7 @@ def extract_text(pdf_path: Path) -> tuple[str, dict]:
 
     doc = fitz.open(str(pdf_path))
     meta = doc.metadata or {}
+    total_pages = doc.page_count
     layout_title = _title_from_layout(doc[0]) if doc.page_count else ""
 
     pages = []
@@ -157,7 +161,6 @@ def extract_text(pdf_path: Path) -> tuple[str, dict]:
         full_text = full_text[:MAX_TEXT_CHARS] + "\n\n[... truncated ...]"
 
     # Warn if PDF appears to be scanned (image-only)
-    total_pages = i if pages else 0
     if total_pages > 0 and len(full_text) < total_pages * 50:
         log("warning: very little text extracted — PDF may be scanned/image-only")
 
@@ -220,21 +223,20 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(prog="grab-pdf", description="Download and extract text from PDFs")
     parser.add_argument("input", help="PDF URL or local file path")
-    parser.add_argument("--output-dir", "-d", help="Output directory")
+    parser.add_argument("--output-dir", "-d", help="Output directory (default: output_dir from config)")
     args = parser.parse_args()
 
     if args.output_dir:
         out_dir = Path(args.output_dir)
         info = process_pdf(args.input, out_dir)
     else:
-        # Local files use parent dir; URLs need a temp dir
+        # Local files use parent dir; URLs go where `grab <url>` puts them
+        from grab.config import default_output_dir
         input_path = Path(args.input)
         if input_path.exists() and input_path.suffix.lower() == ".pdf":
             info = process_pdf(args.input, input_path.parent)
         else:
-            from grab.util import temp_dir
-            with temp_dir("grab_pdf_") as d:
-                info = process_pdf(args.input, d)
+            info = process_pdf(args.input, default_output_dir("documents"))
     print(info.to_json())
 
 

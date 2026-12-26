@@ -22,6 +22,10 @@ from grab.util import add_folder_paths, sanitize_filename
 MAX_TEXT_CHARS = 150_000
 MIN_ARTICLE_CHARS = 200  # below this, article is likely truncated/paywalled
 
+# Statuses that mean "not for you" rather than "not here": worth retrying with
+# the browser's cookies.
+_BLOCKED_STATUSES = {401, 402, 403, 429, 451}
+
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -193,13 +197,24 @@ def process_article(url: str, output_dir: Path,
     """
     domain = urlparse(url).netloc.lower()
 
-    # First attempt: plain fetch
-    html = fetch_html(url)
-    info = extract_article(html, url=url)
+    # First attempt: plain fetch. A refusal or a page with no article text is
+    # exactly what the cookie retry below is for, so hold the error until the
+    # fallbacks have had their turn.
+    info = ArticleInfo(url=url, title="", author="", text="", date="", sitename="", description="")
+    first_error: Exception | None = None
+    try:
+        info = extract_article(fetch_html(url), url=url)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code not in _BLOCKED_STATUSES:
+            raise
+        first_error = e
+        log(f"warning: the site refused the request (HTTP {e.response.status_code})")
+    except RuntimeError as e:
+        first_error = e
 
     # Check if content looks truncated (likely paywalled)
     if len(info.text) < MIN_ARTICLE_CHARS:
-        log(f"warning: only {len(info.text)} chars extracted — may be paywalled")
+        log(f"warning: only {len(info.text)} chars extracted, may be paywalled")
 
         # Try with browser cookies
         if cookies_from_browser:
@@ -231,6 +246,8 @@ def process_article(url: str, output_dir: Path,
 
         if len(info.text) < MIN_ARTICLE_CHARS:
             log("warning: article may be paywalled. try: grab config set cookies_from_browser <browser>")
+        if not info.text and first_error:
+            raise first_error
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -257,17 +274,13 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(prog="grab-article", description="Extract text from web articles")
     parser.add_argument("url", help="Article URL")
-    parser.add_argument("--output-dir", "-d", help="Output directory")
+    parser.add_argument("--output-dir", "-d", help="Output directory (default: output_dir from config)")
     parser.add_argument("--cookies", help="Browser to extract cookies from (e.g. chrome, firefox, zen)")
     args = parser.parse_args()
 
-    if args.output_dir:
-        out_dir = Path(args.output_dir)
-        info = process_article(args.url, out_dir, cookies_from_browser=args.cookies or "")
-    else:
-        from grab.util import temp_dir
-        with temp_dir("grab_article_") as d:
-            info = process_article(args.url, d, cookies_from_browser=args.cookies or "")
+    from grab.config import default_output_dir
+    out_dir = Path(args.output_dir) if args.output_dir else default_output_dir("articles")
+    info = process_article(args.url, out_dir, cookies_from_browser=args.cookies or "")
     print(info.to_json())
 
 

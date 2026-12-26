@@ -533,7 +533,7 @@ def _summarize_anthropic(prompt: str, model: str, **_) -> str:
         import anthropic
     except ImportError:
         raise RuntimeError("anthropic not installed. Install: pip install anthropic")
-    model = model or "claude-sonnet-4-20250514"
+    model = model or "claude-sonnet-5-6"
     log(f"summarizing with anthropic ({model})...")
     client = anthropic.Anthropic()
     progress = _StreamProgress()
@@ -541,7 +541,8 @@ def _summarize_anthropic(prompt: str, model: str, **_) -> str:
     parts: list[str] = []
     try:
         with client.messages.stream(
-            model=model, max_tokens=4096,
+            # Thinking counts toward max_tokens, so leave room beyond the summary.
+            model=model, max_tokens=16000,
             messages=[{"role": "user", "content": prompt}],
         ) as stream:
             for delta in stream.text_stream:

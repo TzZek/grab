@@ -1,7 +1,8 @@
 """Shared utility functions for grab.
 
 Consolidates helpers that were duplicated across modules:
-sanitize_filename, format_duration, human_size, parse_srt, temp_dir.
+sanitize_filename, header_filename, format_duration, human_size, parse_srt,
+temp_dir.
 """
 
 from __future__ import annotations
@@ -17,6 +18,27 @@ from pathlib import Path
 def sanitize_filename(name: str, max_len: int = 80, fallback: str = "untitled") -> str:
     """Remove filesystem-unsafe characters and truncate."""
     return re.sub(r'[\\/*?:"<>|]', "", name)[:max_len].strip() or fallback
+
+
+def header_filename(header: str) -> str | None:
+    """Return the filename from a Content-Disposition header, or None.
+
+    The value comes from the remote server, so only its last path component
+    is kept: a name like "../../.bashrc" or "/etc/x" must never decide which
+    directory a download lands in.
+    """
+    from urllib.parse import unquote
+    m = re.search(r"filename\*\s*=\s*[\w-]+'[\w-]*'([^;]+)", header, re.IGNORECASE)
+    if m:
+        name = unquote(m.group(1).strip().strip('"'))
+    else:
+        m = re.search(r'filename\s*=\s*(?:"([^"]*)"|([^;]+))', header, re.IGNORECASE)
+        if not m:
+            return None
+        name = unquote((m.group(1) or m.group(2) or "").strip())
+    name = re.split(r"[\\/]", name)[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
+    return None if name in ("", ".", "..") else name
 
 
 def format_duration(seconds: float | str | None) -> str:
