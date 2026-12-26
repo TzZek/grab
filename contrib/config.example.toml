@@ -22,13 +22,13 @@ summarize_backend = "ollama"
 summarize_model = "qwen3.8:27b"
 summarize_num_ctx = "32768"
 
-# Tags: Kev decision model picks from a fixed taxonomy (see contrib/kev.service).
+# Tags: Kev decision model picks from a fixed taxonomy (ollama pull kev:9b-q8_0).
 # Without Kev, set tags_backend = "llm" and the summarizer writes the tags.
 auto_tags = "true"
 auto_tags_taxonomy = "security, threat-intel, policy, ai, privacy, devops, cloud, malware, vulnerability, incident-response"
 tags_backend = "decision"
-tags_api_base = "http://localhost:8009"
-tags_model = "kev-latest"
+tags_api_base = "http://localhost:11434"
+tags_model = "kev:9b-q8_0"
 tags_threshold = "0.5"
 
 # Vault layout
@@ -46,3 +46,8 @@ retitle_videos = "true"
 
 archive_articles = "false"
 pdf_articles = "false"
+
+# Look of the pictures of X posts: light, dark or omarchy (colors of the current Omarchy theme)
+post_theme = "light"
+# Show a preview of X posts in the UI without having to tick it
+post_preview = "false"

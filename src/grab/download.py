@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -20,8 +22,10 @@ import httpx
 from grab import MediaInfo, log, vlog
 from grab.clip import ClipRange, cut, write_sidecar
 from grab.image import IMAGE_EXTENSIONS
+from grab.playlist import HINT, linked_entries
 from grab.probe import probe
-from grab.util import header_filename, human_size, ytdlp_cmd
+from grab.progress import run_ytdlp, track
+from grab.util import header_filename, human_size, sanitize_filename, ytdlp_cmd
 
 # Instagram stories and highlights. yt-dlp handles these but needs a logged-in
 # session; cobalt has no reliable support, so we bypass it for these URLs.
@@ -57,7 +61,7 @@ def is_instagram_reel(url: str) -> bool:
 _IMPERSONATE_DOMAINS = {"kick.com"}
 
 
-def _ytdlp_impersonate_args(url: str) -> list[str]:
+def impersonate_args(url: str) -> list[str]:
     """Return --impersonate args for domains behind TLS-fingerprint checks."""
     from urllib.parse import urlparse
     host = urlparse(url).netloc.lower()
@@ -95,28 +99,30 @@ def is_live_channel_url(url: str) -> bool:
 
 
 def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
-    """Fetch metadata (uploader, title, etc.) via yt-dlp without downloading.
+    """Look a link up via yt-dlp without downloading. None if that did not work.
 
-    Returns a dict with keys like 'uploader', 'title', 'upload_date', or None on failure.
+    The result describes one video ('uploader', 'title', 'is_live', ...), or a
+    list, in which case it has 'entries' (two at most, enough to tell).
     """
-    cmd = [*ytdlp_cmd(), "--dump-json", "--no-download", "--no-playlist"]
-    cmd += _ytdlp_impersonate_args(url)
-    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
-    cmd += cookie_args
-    cmd.append(url)
+    cmd = [*ytdlp_cmd(), "-J", "--no-playlist", "--flat-playlist", "--playlist-items", "1:2", *impersonate_args(url)]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if result.returncode == 0:
-            return json.loads(result.stdout)
+        with cookies_for(url, cookies_from_browser) as cookie_args:
+            result = subprocess.run([*cmd, *cookie_args, url], capture_output=True, text=True, timeout=30)
+        info = json.loads(result.stdout) if result.returncode == 0 else None
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
-        pass
-    finally:
-        if cookies_file:
-            try:
-                os.unlink(cookies_file)
-            except OSError:
-                pass
-    return None
+        return None
+    if not isinstance(info, dict):
+        return None
+    entries = [e for e in info.get("entries") or [] if e]
+    if len(entries) == 1 and entries[0].get("_type", "video") == "video":
+        return entries[0]  # a post with one video
+    return info
+
+
+def _uploader(meta: dict | None) -> str:
+    meta = meta or {}
+    first = next((e for e in meta.get("entries") or [] if e), {})
+    return next((str(d[k]) for d in (meta, first) for k in ("uploader", "channel") if d.get(k)), "")
 
 
 def normalize_quality(quality: str | int) -> str:
@@ -159,7 +165,8 @@ def _fetch_cobalt_file(dl_url: str, output_dir: Path, default_stem: str, default
             # Not with_suffix(): titles contain dots ("Dr. Smith v1.5 interview").
             out_path = output_dir / f"{stem}{stem_suffix}{ext}"
             with open(out_path, "wb") as f:
-                f.writelines(stream.iter_bytes(chunk_size=65536))
+                f.writelines(track(stream.iter_bytes(chunk_size=65536), "downloading",
+                                   stream.headers.get("content-length")))
     except httpx.HTTPError as e:
         log(f"cobalt download failed: {e}")
         if out_path:
@@ -178,8 +185,9 @@ def download_cobalt(
     output_dir: Path,
     quality: str = "1080",
     audio_only: bool = False,
+    title: str = "",
 ) -> Path | list[Path] | None:
-    """Try downloading via cobalt API. Returns file path, list of paths for galleries, or None on failure."""
+    """Try downloading via cobalt API. title names files that come without a name. Returns file path, list of paths for galleries, or None on failure."""
     body = {
         "url": url,
         "downloadMode": "audio" if audio_only else "auto",
@@ -203,12 +211,13 @@ def download_cobalt(
         return None
 
     status = data.get("status")
+    stem = sanitize_filename(title, fallback="cobalt_download")
 
     if status in ("redirect", "tunnel"):
         dl_url = data["url"]
     elif status == "picker":
         if not is_instagram_reel(url):
-            return _download_cobalt_picker(data["picker"], output_dir)
+            return _download_cobalt_picker(data["picker"], output_dir, stem)
         dl_url = next((item["url"] for item in data["picker"]
                        if item.get("type") == "video" and item.get("url")), None)
         if not dl_url:
@@ -223,11 +232,11 @@ def download_cobalt(
 
     log("downloading via cobalt...")
     # Instagram sometimes serves only the Reel cover to cobalt.
-    return _fetch_cobalt_file(dl_url, output_dir, "cobalt_download", ".mp4",
+    return _fetch_cobalt_file(dl_url, output_dir, stem, ".mp4",
                               reject_images=is_instagram_reel(url))
 
 
-def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path] | None:
+def _download_cobalt_picker(picker: list[dict], output_dir: Path, stem: str) -> list[Path] | None:
     """Download all items from a cobalt picker response (gallery/carousel).
 
     Returns None when nothing could be fetched, so the caller falls back."""
@@ -240,7 +249,7 @@ def _download_cobalt_picker(picker: list[dict], output_dir: Path) -> list[Path] 
         # cobalt picker item types: "photo", "video", "gif"
         item_type = item.get("type", "")
         default_ext = {"photo": ".jpg", "gif": ".gif"}.get(item_type, ".mp4")
-        out_path = _fetch_cobalt_file(dl_url, output_dir, "cobalt_download", default_ext, stem_suffix=f"_{i}")
+        out_path = _fetch_cobalt_file(dl_url, output_dir, stem, default_ext, stem_suffix=f"_{i}")
         if out_path is None:
             log(f"warning: item {i+1}/{len(picker)} could not be downloaded, skipping it")
             continue
@@ -303,6 +312,22 @@ def _ytdlp_cookie_args(url: str, cookies_from_browser: str) -> tuple[list[str], 
     return [], None
 
 
+@contextmanager
+def cookies_for(url: str, cookies_from_browser: str) -> Iterator[list[str]]:
+    """The yt-dlp cookie arguments for a URL. Removes the file they may refer to."""
+    args, path = _ytdlp_cookie_args(url, cookies_from_browser)
+    try:
+        yield args
+    finally:
+        if path:
+            Path(path).unlink(missing_ok=True)
+
+
+def expired_cookies(stderr: str) -> bool:
+    """Whether yt-dlp said that the site no longer accepts the saved login."""
+    return "cookies are no longer valid" in stderr
+
+
 def download_ytdlp_playlist(
     url: str,
     output_dir: Path,
@@ -331,7 +356,7 @@ def download_ytdlp_playlist(
     log("downloading via yt-dlp (playlist)...")
     yt_stderr = ""
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = run_ytdlp(cmd)
         yt_stderr = result.stderr.strip()
         # yt-dlp drops photo-only story items (no video format to match);
         # gallery-dl is purpose-built for Instagram and picks them up.
@@ -501,14 +526,23 @@ def download_ytdlp(
     audio_only: bool = False,
     cookies_from_browser: str = "",
     clip: ClipRange | None = None,
-) -> Path:
-    """Download via yt-dlp, only the given range if clip is set. Returns file path."""
-    out_template = str(output_dir / "%(title).60s.%(ext)s")
+    several: bool = False,
+) -> Path | list[Path]:
+    """Download via yt-dlp, only the given range if clip is set. Returns file path.
 
-    cmd = [*ytdlp_cmd(), "--no-playlist", "--write-info-json", "-o", out_template]
-    cmd += _ytdlp_impersonate_args(url)
+    several: the link is to a post with more than one video. Fetches them all
+    and returns a list.
+    """
+    out_template = str(output_dir / ("%(title).60s_%(playlist_index)02d.%(ext)s" if several else "%(title).60s.%(ext)s"))
 
-    cookie_args, cookies_file = _ytdlp_cookie_args(url, cookies_from_browser)
+    # --no-playlist only picks the video in a link that names both a video and
+    # a list. For a link to just a list it would still fetch everything.
+    cmd = [*ytdlp_cmd(), "--no-playlist", "--write-info-json", "-o", out_template,
+           # A stream that is still going would be recorded until it ends.
+           "--match-filters", "!is_live"]
+    if not several:
+        cmd += ["--playlist-items", "1"]
+    cmd += impersonate_args(url)
 
     if audio_only:
         # bestaudio avoids pulling the full video just to strip it: Twitch
@@ -534,20 +568,19 @@ def download_ytdlp(
 
     log(f"downloading {clip.label} via yt-dlp..." if clip else "downloading via yt-dlp...")
 
-    try:
-        result = subprocess.run([*cmd, *cookie_args, url], capture_output=True, text=True)
+    with cookies_for(url, cookies_from_browser) as cookie_args:
+        result = run_ytdlp([*cmd, *cookie_args, url])
         if result.returncode and cookie_args and is_instagram_reel(url):
             # A stale Instagram session can break extraction of public Reels.
             log("retrying Instagram Reel without cookies...")
-            public = subprocess.run([*cmd, url], capture_output=True, text=True)
+            public = run_ytdlp([*cmd, url])
             if public.returncode == 0:
                 result = public
-    finally:
-        if cookies_file:
-            try:
-                os.unlink(cookies_file)
-            except OSError:
-                pass
+
+    if expired_cookies(result.stderr or ""):
+        log("warning: the site no longer accepts your saved login, so only public videos will work. "
+            f"To refresh it, log in with {cookies_from_browser or 'your browser'}, "
+            f"then run: grab cobalt cookies {cookies_from_browser or '<browser>'}")
 
     if result.returncode != 0:
         err = (result.stderr or "").strip()
@@ -567,15 +600,28 @@ def download_ytdlp(
         key=lambda f: f.stat().st_mtime, reverse=True,
     )
     if not files:
+        if "does not pass filter" in (result.stdout or ""):
+            raise RuntimeError(_STILL_LIVE)
         raise RuntimeError("yt-dlp produced no output file")
-    _slim_info_json(files[0].with_suffix(".info.json"))
-    return files[0]
+    for file in files:
+        _slim_info_json(file.with_suffix(".info.json"))
+    return sorted(files) if several else files[0]
+
+
+_STILL_LIVE = "this stream is still live, and would be recorded until it ends. Try again when it is over."
 
 
 # yt-dlp's sidecar carries every automatic-caption track URL (150+ languages)
 # and every format record; that is ~10 MB per video and nothing downstream
 # reads it. Keep the descriptive fields only.
 _INFO_JSON_DROP = ("automatic_captions", "formats", "requested_formats", "thumbnails", "heatmap")
+
+
+def _write_info_json(media: Path, meta: dict | None) -> None:
+    """Save what is known about a video next to it, for the notes."""
+    if meta and not meta.get("entries"):
+        details = {k: v for k, v in meta.items() if k not in _INFO_JSON_DROP}
+        media.with_suffix(".info.json").write_text(json.dumps(details, ensure_ascii=False))
 
 
 def _slim_info_json(path: Path) -> None:
@@ -600,8 +646,11 @@ def download(
     audio_only: bool = False,
     cookies_from_browser: str = "",
     clip: ClipRange | None = None,
+    title: str = "",
 ) -> MediaInfo | list[MediaInfo]:
     """Download media and return its metadata.
+
+    title names the files if the site does not.
 
     With clip set, the result is just that range. yt-dlp fetches only the
     part it needs; anything else is downloaded whole and cut here.
@@ -634,15 +683,18 @@ def download(
             log("warning: stories and highlights require Instagram login. "
                 "Set: grab config set cookies_from_browser <browser>")
         meta = fetch_metadata(url, cookies_from_browser)
-        uploader = (meta or {}).get("uploader") or (meta or {}).get("channel") or ""
+        uploader = _uploader(meta)
         paths = download_ytdlp_playlist(url, output_dir, cookies_from_browser)
-        infos = []
-        for p in paths:
-            info = probe(p)
-            info.uploader = uploader or None
-            log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
-            infos.append(info)
-        return infos
+        return _described(paths, uploader)
+
+    meta = fetch_metadata(url, cookies_from_browser)
+    if meta and meta.get("is_live"):
+        raise RuntimeError(_STILL_LIVE)
+    if meta and linked_entries(meta):
+        count = meta.get("playlist_count") if len(meta["entries"]) > 1 else None
+        raise RuntimeError(f"this link is a list{f' of {count}' if count else ''}, not a single video. {HINT}")
+    several = len((meta or {}).get("entries") or []) > 1
+    uploader = _uploader(meta)
 
     # Auto-start cobalt for platforms that need it
     if not cobalt_api:
@@ -654,9 +706,6 @@ def download(
             except Exception as e:
                 log(f"cobalt auto-start failed: {e}, trying yt-dlp...")
 
-    # Fetch metadata (uploader, title) in parallel-ish with download
-    meta = fetch_metadata(url, cookies_from_browser)
-    uploader = (meta or {}).get("uploader") or (meta or {}).get("channel") or ""
     if uploader:
         vlog(f"metadata: uploader={uploader}")
     if clip:
@@ -665,23 +714,24 @@ def download(
     needs_cut = clip is not None
 
     if cobalt_api:
-        result = download_cobalt(url, cobalt_api, output_dir, quality, audio_only)
+        result = download_cobalt(url, cobalt_api, output_dir, quality, audio_only,
+                                 title or str((meta or {}).get("title") or ""))
         if isinstance(result, list):
-            # Gallery/carousel: return list of MediaInfo
-            infos = []
-            for p in result:
-                info = probe(p)
-                info.uploader = uploader or None
-                log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
-                infos.append(info)
-            return infos
+            return _described(result, uploader)
         path = result
-        if path is None:
+        if path:
+            _write_info_json(path, meta)
+        else:
             vlog("cobalt failed, falling back to yt-dlp")
             log("cobalt failed, falling back to yt-dlp...")
 
     if path is None:
+        if several and clip:
+            raise ValueError("--clip needs a post with a single video")
         try:
+            if several:
+                return _described(download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser,
+                                                 several=True), uploader)
             if clip:
                 try:
                     path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser, clip=clip)
@@ -700,13 +750,7 @@ def download(
                 raise
             log("no video in this post, fetching photos via gallery-dl...")
             paths = download_gallery_dl(url, output_dir, cookies_from_browser)
-            infos = []
-            for p in paths:
-                info = probe(p)
-                info.uploader = uploader or None
-                log(f"downloaded: {p.name} ({human_size(info.size_bytes)})")
-                infos.append(info)
-            return infos
+            return _described(paths, uploader)
         # yt-dlp .info.json has metadata too
         if not uploader:
             for sj in output_dir.glob("*.info.json"):
@@ -733,6 +777,16 @@ def download(
     info.uploader = uploader or None
     log(f"downloaded: {path.name} ({human_size(info.size_bytes)})")
     return info
+
+
+def _described(paths: list[Path], uploader: str) -> list[MediaInfo]:
+    infos = []
+    for path in paths:
+        info = probe(path)
+        info.uploader = uploader or None
+        log(f"downloaded: {path.name} ({human_size(info.size_bytes)})")
+        infos.append(info)
+    return infos
 
 
 def _ext_from_content_type(ct: str) -> str | None:

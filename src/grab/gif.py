@@ -7,12 +7,12 @@ Run directly: python -m grab.gif video.mp4 -o output.gif
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from grab import MediaInfo, log
 from grab.probe import probe as probe_file
-from grab.util import human_size
+from grab.progress import run_ffmpeg
+from grab.util import human_size, partial, temp_dir
 
 
 def to_gif(
@@ -23,6 +23,7 @@ def to_gif(
     max_bytes: int | None = None,
     start: float | None = None,
     duration: float | None = None,
+    colors_from: str = "diff",
 ) -> MediaInfo:
     """Convert video to GIF using ffmpeg two-step palette method.
 
@@ -32,6 +33,7 @@ def to_gif(
         max_bytes: Target max size — will reduce fps/width to fit
         start: Start time in seconds (trim)
         duration: Duration in seconds (trim)
+        colors_from: "diff" picks the 256 colors for what moves, "full" for the whole picture
     """
     input_path = Path(input_path)
     if not input_path.exists():
@@ -43,9 +45,9 @@ def to_gif(
         output_path = Path(output_path)
 
     if max_bytes:
-        return _compress_gif(input_path, output_path, max_bytes, fps, width, start, duration)
+        return _compress_gif(input_path, output_path, max_bytes, fps, width, start, duration, colors_from)
 
-    _generate_gif(input_path, output_path, fps, width, start, duration)
+    _generate_gif(input_path, output_path, fps, width, start, duration, colors_from)
     info = probe_file(output_path)
     log(f"gif: {human_size(info.size_bytes)}, {info.width}x{info.height}")
     return info
@@ -58,9 +60,9 @@ def _generate_gif(
     width: int,
     start: float | None,
     duration: float | None,
+    colors_from: str = "diff",
 ) -> None:
     """Two-pass GIF generation: palette → final output."""
-    palette = input_path.with_suffix(".palette.png")
 
     time_args = []
     if start is not None:
@@ -71,22 +73,12 @@ def _generate_gif(
     # min() so small inputs are never upscaled (preset widths can exceed the source)
     filters = f"fps={fps},scale='min(iw,{width})':-1:flags=lanczos"
 
-    # Pass 1: generate palette
-    _run_ffmpeg([
-        *time_args, "-i", str(input_path),
-        "-vf", f"{filters},palettegen=stats_mode=diff",
-        "-y", str(palette),
-    ])
-
-    # Pass 2: apply palette
-    _run_ffmpeg([
-        *time_args, "-i", str(input_path),
-        "-i", str(palette),
-        "-lavfi", f"{filters} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5",
-        "-y", str(output_path),
-    ])
-
-    palette.unlink(missing_ok=True)
+    with temp_dir("grab_gif_") as tmp, partial(output_path) as part:
+        palette = tmp / "palette.png"
+        run_ffmpeg([*time_args, "-i", str(input_path), "-vf", f"{filters},palettegen=stats_mode={colors_from}", str(palette)])
+        run_ffmpeg([*time_args, "-i", str(input_path), "-i", str(palette),
+                    "-lavfi", f"{filters} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5", str(part)],
+                   "making the GIF", duration or probe_file(input_path).duration_seconds)
 
 
 def _compress_gif(
@@ -97,6 +89,7 @@ def _compress_gif(
     width: int,
     start: float | None,
     duration: float | None,
+    colors_from: str = "diff",
 ) -> MediaInfo:
     """Iteratively reduce quality to hit target size."""
     # Work down from the real width: _generate_gif never upscales, so steps
@@ -114,7 +107,7 @@ def _compress_gif(
     ]
 
     for try_fps, try_width in attempts:
-        _generate_gif(input_path, output_path, try_fps, try_width, start, duration)
+        _generate_gif(input_path, output_path, try_fps, try_width, start, duration, colors_from)
         size = output_path.stat().st_size
         if size <= max_bytes:
             log(f"gif fits at {try_fps}fps, {try_width}px wide")
@@ -123,13 +116,6 @@ def _compress_gif(
 
     log("warning: could not reach target GIF size")
     return probe_file(output_path)
-
-
-def _run_ffmpeg(args: list[str]) -> None:
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", *args]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed:\n{result.stderr}")
 
 
 def main() -> None:

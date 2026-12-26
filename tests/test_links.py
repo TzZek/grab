@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from helpers import TempDirCase, ffmpeg
+from helpers import TempDirCase, ffmpeg, until
 
 import grab
 from grab import opener
@@ -80,8 +80,10 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
             async with app.run_test(size=(180, 50)) as pilot:
                 self.assertFalse(app.query_one("#open").display)
                 await app.workers.wait_for_complete()
-                app._execute(["--clip=0-1", str(video)])
-                await app.workers.wait_for_complete()
+                app.query_one("#clip-end").value = "0:01"
+                await pilot.pause()
+                await pilot.press("ctrl+r")
+                await until(pilot, lambda: app._saved and not app._job)
                 await pilot.pause()
                 saved = app._saved
                 self.assertEqual((saved.parent, saved.exists()), (self.dir, True))

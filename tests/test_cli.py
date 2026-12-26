@@ -101,7 +101,7 @@ class Media(CliCase):
             return [probe(p) for p in sorted(d.iterdir())]
         first = self.run_cli(result=carousel("a", "red", "blue"))
         before = [Path(i["path"]).read_bytes() for i in first]
-        self.run_cli(result=carousel("b", "green", "white"))
+        self.run_cli("--again", result=carousel("b", "green", "white"))
         self.assertEqual([Path(i["path"]).read_bytes() for i in first], before)
         self.assertEqual(len(self.saved()), 4)
 
@@ -196,6 +196,17 @@ class Cobalt(TempDirCase):
             cobalt.sync_cookies("brave")
         self.assertEqual(self.cookies.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(self.cookies.read_text()), {"twitter": ["a=b"]})
+
+    def test_a_login_is_only_replaced_by_a_login(self):
+        saved = {"twitter": ["auth_token=old"], "reddit": ["reddit_session=old"]}
+        self.cookies.write_text(json.dumps(saved))
+        visitor = {"twitter": ["guest_id=1; ct0=2"], "reddit": ["token_v2=x"]}
+        with patch.object(cobalt, "extract_cookies", return_value=visitor):
+            self.assertFalse(cobalt.sync_cookies("brave"))
+        self.assertEqual(json.loads(self.cookies.read_text()), saved)
+        with patch.object(cobalt, "extract_cookies", return_value={**visitor, "twitter": ["ct0=2; auth_token=new"]}):
+            self.assertTrue(cobalt.sync_cookies("brave"))
+        self.assertEqual(json.loads(self.cookies.read_text()), {**saved, "twitter": ["ct0=2; auth_token=new"]})
 
     def test_container_is_local_and_can_read_the_cookies(self):
         self.cookies.write_text("{}")

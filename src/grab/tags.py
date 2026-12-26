@@ -6,7 +6,7 @@ a yes/no question per tag plus one choice question for the primary topic.
 No regex parsing, no invented tags, and a threshold the user can tune.
 
 Works with:
-  Kev   (local)  python -m kev.serve --run jaredpalmer/kev-9b --port 8009
+  Kev   (local)  ollama pull kev:9b-q8_0 (Ollama 0.40.4 or later), or Kev's own server
   Jev   (cloud)  https://api.typesafe.ai  with tags_api_key set
 
 Run directly: python -m grab.tags transcript.txt --taxonomy "security, ai, devops"
@@ -24,6 +24,10 @@ from grab import log, vlog
 # drops measurably. ~3.5 chars/token leaves headroom for the context block.
 DEFAULT_MAX_CHARS = 26000
 DEFAULT_TIMEOUT = 120.0
+DEFAULT_API_BASE = "http://localhost:11434"  # Ollama
+DEFAULT_MODEL = "kev:9b-q8_0"
+# Without a way out the model has to name a topic for a cooking video too.
+NO_TOPIC = "none of these"
 
 
 class DecisionError(RuntimeError):
@@ -61,7 +65,7 @@ def build_request(text: str, taxonomy: list[str], model: str, context: str = "",
         questions["primary"] = {
             "type": "choice",
             "instructions": "Which single topic best describes the main subject of this content?",
-            "criteria": {tag: None for tag in taxonomy},
+            "criteria": {**{tag: None for tag in taxonomy}, NO_TOPIC: "The content is about something else"},
         }
     return {"state": state, "model": model, "questions": questions}
 
@@ -69,8 +73,8 @@ def build_request(text: str, taxonomy: list[str], model: str, context: str = "",
 def pick_tags(answers: dict, taxonomy: list[str], threshold: float, max_tags: int) -> list[str]:
     """Turn per-question probabilities into an ordered tag list.
 
-    The primary-topic choice always makes the cut so a note never ends up
-    untagged just because every yes/no fell under the threshold.
+    The primary topic always makes the cut, also when its yes/no fell under
+    the threshold. Content that fits none of the topics gets no tags.
     """
     scored: list[tuple[str, float]] = []
     for tag in taxonomy:
@@ -96,8 +100,8 @@ def decide_tags(text: str, taxonomy: str | list[str], api_base: str = "",
     tags = parse_taxonomy(taxonomy)
     if not tags:
         return []
-    base = (api_base or "http://localhost:8009").rstrip("/")
-    model = model or "kev-latest"
+    base = (api_base or DEFAULT_API_BASE).rstrip("/")
+    model = model or DEFAULT_MODEL
     body = build_request(text, tags, model, context=context, max_chars=max_chars)
     headers = {"content-type": "application/json"}
     if api_key:

@@ -60,6 +60,21 @@ class Notes(TempDirCase):
         self.assertIn("the summary", note.read_text())
         self.assertEqual(len(self.names()), 2)
 
+    def test_transcript_times_link_to_the_video(self):
+        segments = [{"start": s, "end": s + 9, "text": f"Sentence {s}."} for s in range(0, 100, 10)]
+
+        def body(**meta):
+            vault = self.dir / str(len(self.names()))
+            write_note("s", vault, "n", meta={"title": "T", **meta}, transcript="plain", segments=segments,
+                       transcript_folder="t")
+            return (vault / "t/TRAN T.md").read_text().split("# Transcript: T\n\n")[1]
+        text = body(webpage_url="https://www.youtube.com/watch?v=a")
+        self.assertTrue(text.startswith("[0:00](https://www.youtube.com/watch?v=a&t=0s) Sentence 0. Sentence 10."))
+        self.assertEqual([p[:6] for p in text.split("\n\n")], ["[0:00]", "[0:30]", "[1:00]", "[1:30]"])
+        self.assertTrue(body(webpage_url="https://pod/1").startswith("**0:00** Sentence 0."))
+        clip = {"start": 65.0, "end": 200, "source": "https://youtu.be/a"}
+        self.assertIn("[1:35](https://youtu.be/a?t=95s) Sentence 30.", body(webpage_url="https://youtu.be/a?t=65s", clip=clip))
+
     def test_quotes_in_podcast_fields(self):
         note = write_note("s", self.dir, "n", meta={"title": "T", "show": 'The "Best" Show', "source": "u"},
                           content_type="podcast-note")

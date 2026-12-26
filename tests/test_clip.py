@@ -65,7 +65,7 @@ class MediaCase(TempDirCase):
     def run_cli(self, *argv):
         args = cli.build_parser().parse_args(list(argv))
         with contextlib.redirect_stdout(io.StringIO()) as stdout:
-            cli.run_single(args.url, args, self.config)
+            cli.run_single(args.urls[0], args, self.config)
         return json.loads(stdout.getvalue())
 
 
@@ -113,7 +113,7 @@ class Downloading(TempDirCase):
                 return CompletedProcess(cmd, 1, stderr="ffmpeg exited with code 234")
             (self.dir / "Talk.mp4").touch()
             return CompletedProcess(cmd, 0)
-        with patch.object(download.subprocess, "run", side_effect=fake_run), \
+        with patch.object(download, "run_ytdlp", side_effect=fake_run), \
              patch.object(download, "fetch_metadata", return_value=self.META), \
              patch.object(download, "_ytdlp_cookie_args", return_value=([], None)), \
              patch.object(download, "cut", side_effect=lambda path, *_: path) as self.cut, \

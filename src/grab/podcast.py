@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from grab import log
+from grab.progress import run_ytdlp, track
 from grab.util import add_folder_paths, format_duration, sanitize_filename, ytdlp_cmd
 
 _HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -34,9 +35,11 @@ class PodcastInfo:
     # Page or audio URL of this one episode. Differs from url when that is a
     # feed, which points at whatever episode is newest today.
     episode_url: str = ""
+    # The audio was there already, so a transcript next to it is still good.
+    reused: bool = False
 
     def to_dict(self) -> dict:
-        data = {k: v for k, v in asdict(self).items() if v}
+        data = {k: v for k, v in asdict(self).items() if v and k != "reused"}
         return add_folder_paths(data, "path")
 
     def to_json(self) -> str:
@@ -112,8 +115,8 @@ def _parse_rss_feed(url: str) -> list[dict]:
     return episodes
 
 
-def _download_audio(audio_url: str, output_dir: Path, filename: str = "") -> Path:
-    """Download audio file from URL."""
+def _download_audio(audio_url: str, output_dir: Path, filename: str = "") -> tuple[Path, bool]:
+    """Download audio file from URL. The second value is True if it was there already."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if not filename:
@@ -131,18 +134,20 @@ def _download_audio(audio_url: str, output_dir: Path, filename: str = "") -> Pat
         ct = stream.headers.get("content-type", "").lower()
         if ct.startswith("text/html"):
             raise RuntimeError(f"expected audio but got a web page from {audio_url}")
+        size = stream.headers.get("content-length")
+        if out_path.is_file() and size == str(out_path.stat().st_size):
+            log("already have this episode")
+            return out_path, True
         with open(part_path, "wb") as f:
-            f.writelines(stream.iter_bytes(chunk_size=65536))
+            f.writelines(track(stream.iter_bytes(chunk_size=65536), "downloading", size))
     part_path.replace(out_path)
 
     log(f"downloaded: {out_path.name} ({out_path.stat().st_size / 1024:.0f} KB)")
-    return out_path
+    return out_path, False
 
 
 def _download_via_ytdlp(url: str, output_dir: Path) -> Path:
     """Download podcast audio via yt-dlp (for Spotify etc)."""
-    import subprocess
-
     log("downloading via yt-dlp...")
     output_dir.mkdir(parents=True, exist_ok=True)
     template = str(output_dir / "%(title).80s.%(ext)s")
@@ -154,7 +159,7 @@ def _download_via_ytdlp(url: str, output_dir: Path) -> Path:
            "-x", "--audio-format", "mp3", "--write-info-json",
            "--no-simulate", "--print", "after_move:filepath",
            "-o", template, url]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = run_ytdlp(cmd)
     if result.returncode != 0:
         raise RuntimeError(f"yt-dlp failed: {result.stderr.strip()}")
 
@@ -187,12 +192,13 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
 
     meta = None
     audio_path = None
+    reused = False
 
     if domain == "podcasts.apple.com":
         meta = _resolve_apple_podcast(url)
         if meta:
             safe = sanitize_filename(meta["title"], fallback="episode")
-            audio_path = _download_audio(meta["audio_url"], output_dir, f"{safe}.mp3")
+            audio_path, reused = _download_audio(meta["audio_url"], output_dir, f"{safe}.mp3")
         else:
             # Older than the API's 200 most recent; yt-dlp reads the page.
             audio_path = _download_via_ytdlp(url, output_dir)
@@ -207,7 +213,7 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
         meta = ep
         if ep.get("audio_url"):
             safe = sanitize_filename(ep["title"], fallback="episode")
-            audio_path = _download_audio(ep["audio_url"], output_dir, f"{safe}.mp3")
+            audio_path, reused = _download_audio(ep["audio_url"], output_dir, f"{safe}.mp3")
 
     else:
         # Spotify and everything else: let yt-dlp try
@@ -226,6 +232,7 @@ def process_podcast(url: str, output_dir: Path) -> PodcastInfo:
         description=meta.get("description", ""),
         date=meta.get("date", ""),
         episode_url=meta.get("episode_url") or url,
+        reused=reused,
     )
 
 

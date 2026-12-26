@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from grab import log
-from grab.util import add_folder_paths, parse_srt, ytdlp_cmd
+from grab.progress import Progress, run_lines
+from grab.util import add_folder_paths, parse_subtitles, ytdlp_cmd
 
 
 @dataclass
@@ -29,9 +31,10 @@ class TranscriptInfo:
     language: str | None = None
     srt_path: str | None = None
     json_path: str | None = None
+    segments: list[dict] = field(default_factory=list)  # {"start", "end", "text"}
 
     def to_dict(self) -> dict:
-        data = {k: v for k, v in asdict(self).items() if v is not None}
+        data = {k: v for k, v in asdict(self).items() if v is not None and k != "segments"}
         return add_folder_paths(data, "srt_path", "json_path")
 
     def to_json(self) -> str:
@@ -89,13 +92,26 @@ def _save_transcript(segments: list, lang: str | None, source: str,
         for s in segments
     ]
     text = " ".join(s["text"] for s in seg_dicts)
-    _warn_on_gaps(seg_dicts)
+    if source != "ytdlp-subs":
+        _warn_on_gaps(seg_dicts)
 
     json_path = output_dir / (input_path.stem + ".transcript.json")
     json_path.write_text(json.dumps({"text": text, "language": lang, "segments": seg_dicts}, indent=2))
 
     return TranscriptInfo(text=text, source=source, language=lang,
-                          srt_path=str(srt_path), json_path=str(json_path))
+                          srt_path=str(srt_path), json_path=str(json_path), segments=seg_dicts)
+
+
+def load_transcript(media_path: Path) -> TranscriptInfo | None:
+    """The transcript an earlier run saved next to a file, if there is one."""
+    json_path, srt_path = media_path.with_suffix(".transcript.json"), media_path.with_suffix(".srt")
+    try:
+        data = json.loads(json_path.read_text())
+        return TranscriptInfo(text=data["text"], source="an earlier run", language=data.get("language"),
+                              srt_path=str(srt_path) if srt_path.exists() else None,
+                              json_path=str(json_path), segments=data["segments"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -131,8 +147,9 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
         tmp_dir = Path(tmp)
         # --no-playlist: with a watch?v=...&list=... URL every video in the
         # list would write to the same subtitle file, and the first one wins.
-        cmd = [*ytdlp_cmd(), "--no-playlist", "--write-subs", "--sub-lang", lang,
-               "--sub-format", "srt", "--skip-download", "-o", str(tmp_dir / "subs"), url]
+        cmd = [*ytdlp_cmd(), "--no-playlist", "--write-subs",
+               "--sub-langs", f"{lang},{lang}-.*",  # also en-US, en-GB
+               "--sub-format", "srt/vtt/best", "--convert-subs", "srt", "--skip-download", "-o", str(tmp_dir / "subs"), url]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         except FileNotFoundError:
@@ -143,14 +160,11 @@ def _transcribe_ytdlp_subs(url_or_path: str, output_dir: Path, language: str,
         if result.returncode != 0:
             return None
 
-        for ext in (f".{lang}.srt", f".{lang}.vtt"):
-            srt_path = tmp_dir / f"subs{ext}"
-            if srt_path.exists():
-                text = parse_srt(srt_path.read_text())
-                import shutil
-                final = output_dir / f"{stem}.srt"
-                shutil.copy2(srt_path, final)
-                return TranscriptInfo(text=text, source="ytdlp-subs", language=lang, srt_path=str(final))
+        # The plain language first, then its regional versions.
+        for path in sorted([*tmp_dir.glob("subs.*.srt"), *tmp_dir.glob("subs.*.vtt")], key=lambda p: (len(p.name), p.name)):
+            segments = parse_subtitles(path.read_text(encoding="utf-8", errors="replace"))
+            if segments:
+                return _save_transcript(segments, lang, "ytdlp-subs", Path(f"{stem}.srt"), output_dir)
     return None
 
 
@@ -172,7 +186,12 @@ def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, l
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt
     segments_iter, info = wmodel.transcribe(str(input_path), **kwargs)
-    return _save_transcript(list(segments_iter), info.language, "faster-whisper", input_path, output_dir)
+    segments = []
+    with Progress("transcribing", info.duration) as progress:
+        for segment in segments_iter:
+            segments.append(segment)
+            progress.update(segment.end)
+    return _save_transcript(segments, info.language, "faster-whisper", input_path, output_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +262,15 @@ def _transcribe_whisper_cpp(input_path: Path, output_dir: Path, model: str, lang
 
         out_base = tmp_dir / "out"
         cmd = [whisper_bin, "-m", str(model_path), "-f", str(wav), "-oj", "-of", str(out_base),
-               "-l", language or "auto", "-np"]
+               "-l", language or "auto", "-np", "-pp"]
         if initial_prompt:
             cmd += ["--prompt", initial_prompt]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        with Progress("transcribing", 100) as progress:
+            def on_line(line: str) -> bool:
+                if (m := re.search(r"progress =\s*(\d+)%", line)):
+                    progress.update(int(m[1]))
+                return m is not None
+            result = run_lines(cmd, on_line, stream="stderr")
         if result.returncode != 0:
             raise RuntimeError(f"whisper.cpp failed:\n{result.stderr or result.stdout}")
 

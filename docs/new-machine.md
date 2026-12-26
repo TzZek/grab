@@ -74,9 +74,9 @@ sudo systemctl enable --now ollama
 ollama pull qwen3.8:27b        # about 17 GB
 ```
 
-**Tags: Kev decision model** (optional; about 20 GB of memory)
+**Tags: Kev decision model** (optional; about 12 GB of memory)
 
-Follow the comments at the top of `contrib/kev.service`. To skip Kev, set
+`ollama pull kev:9b-q8_0` (needs Ollama 0.40.4 or later). To skip Kev, set
 `tags_backend = "llm"` and the summarizer writes the tags instead.
 
 ## 6. Memory budget
@@ -84,7 +84,7 @@ Follow the comments at the top of `contrib/kev.service`. To skip Kev, set
 | Model | Memory |
 |---|---|
 | qwen3.8:27b | about 17 GB |
-| Kev-9B | about 20 GB |
+| Kev-9B | about 12 GB |
 | whisper large-v3-turbo | under 2 GB |
 
 On a machine with an integrated AMD GPU the models use system RAM. Make sure
@@ -96,11 +96,11 @@ A machine that cannot hold the models can borrow another's over the network:
 ```bash
 grab config set summarize_backend openai-compatible
 grab config set summarize_api_base http://other-pc:11434/v1
-grab config set tags_api_base http://other-pc:8009
+grab config set tags_api_base http://other-pc:11434
 ```
 
 The serving machine must listen beyond localhost (`OLLAMA_HOST=0.0.0.0` for
-Ollama, `--host 0.0.0.0` on the Kev command).
+Ollama).
 
 ## 7. The vault
 

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -15,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from grab import log
 from grab.compress import AUDIO_CODECS
 from grab.probe import probe
+from grab.progress import run_ffmpeg
 
 _HELP = "Use START-END, for example 12:30-13:45, 90-120, 1:02:03- (to the end)."
 _UNITS_RE = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", re.IGNORECASE)
@@ -89,13 +89,6 @@ def parse_range(text: str) -> ClipRange:
     return ClipRange(start, end)
 
 
-def run_ffmpeg(args: list[str], cwd: Path | None = None) -> None:
-    result = subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
-                            capture_output=True, text=True, cwd=cwd)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed:\n{result.stderr}")
-
-
 def cut(input_path: Path, output_dir: Path, clip: ClipRange) -> Path:
     """Write the range to output_dir under the same name and return its path.
 
@@ -118,7 +111,8 @@ def cut(input_path: Path, output_dir: Path, clip: ClipRange) -> Path:
     # Written under another name first: the output may replace the input.
     part = output_dir / f"cutting{ext}"
     length = ["-t", f"{clip.end - clip.start:.3f}"] if clip.end is not None else []
-    run_ffmpeg(["-ss", f"{clip.start:.3f}", "-i", str(input_path), *length, *codecs, str(part)])
+    run_ffmpeg(["-ss", f"{clip.start:.3f}", "-i", str(input_path), *length, *codecs, str(part)],
+               "cutting", (clip.end or info.duration_seconds or 0) - clip.start)
     part.replace(output)
     return output
 
@@ -141,6 +135,20 @@ def clip_url(url: str, clip: ClipRange) -> str:
             return urlunparse(parts)
     end = f",{clip.end:g}" if clip.end is not None else ""
     return urlunparse(parts._replace(fragment=f"t={clip.start:g}{end}"))
+
+
+def moment_url(url: str, seconds: float) -> str | None:
+    """Link to one moment in a video, or None where links cannot do that."""
+    parts = urlparse(url)
+    host = parts.netloc.lower().removeprefix("www.").removeprefix("m.")
+    if host in ("youtube.com", "youtu.be", "twitch.tv"):
+        query = [(k, v) for k, v in parse_qsl(parts.query) if k not in ("t", "start", "end")]
+        return urlunparse(parts._replace(query=urlencode([*query, ("t", f"{int(seconds)}s")]), fragment=""))
+    if host in ("vimeo.com", "dailymotion.com"):
+        if host == "vimeo.com":
+            return urlunparse(parts._replace(fragment=f"t={int(seconds)}s"))
+        return urlunparse(parts._replace(query=f"start={int(seconds)}"))
+    return None
 
 
 def write_sidecar(media_path: Path, meta: dict, url: str, clip: ClipRange) -> None:

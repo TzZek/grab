@@ -104,7 +104,7 @@ class Quality(ServerCase):
             self.cmd = cmd
             (self.dir / "v.mp4").touch()
             return CompletedProcess(cmd, 0)
-        with patch("grab.download.subprocess.run", side_effect=fake_run), \
+        with patch("grab.download.run_ytdlp", side_effect=fake_run), \
              patch("grab.download._ytdlp_cookie_args", return_value=([], None)):
             download_ytdlp("https://youtube.com/watch?v=a", self.dir, quality)
         opts = yt_dlp.parse_options([a for a in self.cmd[self.cmd.index("--no-playlist"):] if a != "--write-info-json"])
@@ -177,7 +177,7 @@ class Podcasts(ServerCase):
         audio = self.dir / "New v1.5 ep.mp3"
         audio.touch()
         (self.dir / "New v1.5 ep.info.json").write_text(json.dumps({"title": "New", "duration": 65}))
-        with patch("subprocess.run", return_value=CompletedProcess([], 0, stdout=f"{audio}\n")) as run:
+        with patch("grab.podcast.run_ytdlp", return_value=CompletedProcess([], 0, stdout=f"{audio}\n")) as run:
             info = podcast.process_podcast("https://show.podbean.com/e/new/", self.dir)
         self.assertEqual((info.title, info.path, info.duration), ("New", str(audio), "1m05s"))
         self.assertIn("--no-playlist", run.call_args.args[0])

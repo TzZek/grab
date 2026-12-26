@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import signal
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import grab
-from grab import dim, log, log_file
+from grab import dim, history, log, log_file, omarchy
 from grab.clip import ClipRange, cut, parse_range, write_sidecar
 from grab.compress import compress
 from grab.config import load as load_config
@@ -30,9 +33,13 @@ from grab.download import download, normalize_quality
 from grab.gif import to_gif
 from grab.image import is_image, resize_image
 from grab.naming import deduplicate, generate_filename
+from grab.playlist import parse_items
+from grab.post import Post, PostError, post_id
 from grab.presets import MB, PRESETS, resolve_preset
 from grab.probe import probe
-from grab.util import temp_dir
+from grab.util import add_folder_paths, copy_file, sanitize_filename, temp_dir
+
+THEMES = ("light", "dark", omarchy.NAME)
 
 
 def get_output_dir(cli_dir: str | None, config: dict, subfolder: str | None = None) -> Path:
@@ -83,12 +90,17 @@ Examples:
   grab clip <url> 12:30-13:45           only that part (also: --clip 12:30-13:45)
   grab clip video.mp4 0:10-0:40 --captions -p discord
   grab --batch urls.txt -p discord      batch download from a file
+  grab <url> <url> <url>                several links, one after the other
+  grab <x post> --post                  a picture of a post on X, with its photos
+  grab <x post> --post-gif              also a GIF in which the post's video plays
+  grab <playlist> --items 1-3,7         some videos of a playlist (or: --items all)
 
 Subcommands (each runs standalone, see --help for each):
   grab article <url>      grab podcast <url>      grab pdf <url>
   grab image <file/url>   grab archive submit <url>
   grab transcribe <file>  grab summarize <file>
   grab gif <file>         grab cobalt status      grab presets
+  grab post <url>         what a post on X says, with its full links
   grab doctor             check that this machine has everything the config needs
 
 Profiles (~/.config/grab/config.toml [profiles.NAME] sections):
@@ -112,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("url", nargs="?", help="URL to download")
+    p.add_argument("urls", nargs="*", metavar="url", help="URL to download (several are done one after the other)")
     preset_arg = p.add_argument(
         "-p", "--preset", metavar="PRESET|SIZE",
         help="Size target: "
@@ -134,6 +146,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Get only part of a video or audio, e.g. 12:30-13:45, 90-120, 1:02:03- (to the end)")
     p.add_argument("--captions", action="store_true",
                    help="Transcribe the speech and burn it into the video as captions")
+    p.add_argument("--items", metavar="LIST",
+                   help="Which videos of a playlist, channel or album to get: all, or numbers like 1-3,7")
+    p.add_argument("--post", action="store_true",
+                   help="Save a picture of a post on X, with its photos or a still of its video")
+    p.add_argument("--post-gif", action="store_true",
+                   help="Also save the post as a GIF in which its video plays (with --clip: that part of it)")
+    p.add_argument("--post-gif-seconds", type=float, default=3, metavar="N",
+                   help="Length of that GIF (default: 3)")
+    p.add_argument("--full-links", action="store_true",
+                   help="Write out the links in the picture of a post, where X cuts them off")
+    p.add_argument("--post-theme", choices=THEMES, help="Look of the picture; omarchy takes the colors of your current Omarchy theme (default: light)")
+    p.add_argument("--post-media", action="store_true", help="With --post, also save the video or photos themselves")
+    p.add_argument("--again", action="store_true", help="Download even if an earlier run already saved the same thing")
     p.add_argument("--json", action="store_true", help="Output JSON only (no human summary)")
     p.add_argument("--batch", metavar="FILE", help="Read URLs from file (one per line, - for stdin)")
     p.add_argument("--transcribe", action="store_true", help="Transcribe audio/video to text")
@@ -197,7 +222,7 @@ def _user_set_dests(parser: argparse.ArgumentParser, argv: list[str]) -> set[str
     """
     for action in parser._actions:
         action.default = argparse.SUPPRESS
-    return set(vars(parser.parse_args(argv)))
+    return set(vars(parser.parse_intermixed_args(argv)))
 
 
 def _apply_profile(args: argparse.Namespace, profile: dict, user_set: set[str]) -> None:
@@ -239,7 +264,7 @@ def process_media(info, url: str, downloaded_path: Path, out_dir: Path, args: ar
                   username: str | None = None, output: Path | None = None, stem_suffix: str = "") -> Path | None:
     """Compress to the preset if one applies. Returns None when nothing was written.
 
-    url is passed separately because args.url is empty for --batch runs.
+    url is passed separately because a run can have several.
     """
     def target(ext: str) -> Path:
         return output or make_output_path(url, downloaded_path, out_dir, config, ext=ext,
@@ -308,7 +333,7 @@ def _retitle(note_meta: dict, summary: str, args: argparse.Namespace, config: di
 def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: dict,
                         content_type: str, folder_key: str, default_folder: str,
                         output_path: Path, meta: dict | None = None,
-                        media_path: Path | None = None) -> None:
+                        media_path: Path | None = None, segments: list[dict] | None = None) -> None:
     """Shared summarize → obsidian pipeline for all content types."""
     from grab.summarize import get_default_prompt
     from grab.summarize import summarize as run_summarize
@@ -340,8 +365,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
     vault_path = config.get("obsidian_vault", "")
     if args.vault or vault_path:
         if not vault_path:
-            log("error: no obsidian_vault configured. Run: grab config set obsidian_vault /path/to/vault")
-            return
+            raise ValueError("no obsidian_vault configured. Run: grab config set obsidian_vault /path/to/vault")
         from grab.obsidian import print_link, write_note
         vault = Path(vault_path)
         note_meta = dict(meta or {})
@@ -360,6 +384,7 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
             transcript_prefix=config.get("note_transcript_prefix", "TRAN"),
             title_max=int(config.get("note_title_max", "60") or 60),
             transcript_folder=config.get("obsidian_transcript_folder", ""),
+            segments=segments if _is_truthy(config.get("transcript_timestamps", "true")) else None,
         )
         if not args.json:
             print_link(vault, note_path)
@@ -382,10 +407,11 @@ def _transcribe(path: Path, url: str, args: argparse.Namespace, config: dict, me
 def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespace, config: dict,
                               content_type: str = "video-note", folder_key: str = "obsidian_folder",
                               default_folder: str = "reference/videos", extra_meta: dict | None = None,
-                              transcript=None) -> None:
+                              transcript=None, reused: bool = False) -> None:
     """Run the transcribe → summarize → obsidian pipeline for media.
 
     transcript: a TranscriptInfo made earlier in the run, to save doing it twice.
+    reused: the file is from an earlier run, and so is any transcript next to it.
     """
     do_summarize = args.summarize or args.vault
     do_transcribe = args.transcribe or do_summarize
@@ -396,7 +422,10 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
     meta = load_video_metadata(final_path)
     meta["source"] = url
     meta.update(extra_meta or {})
-    if transcript:
+    earlier = _earlier_transcript(final_path, args) if reused and not transcript else None
+    if earlier:
+        t_info = earlier
+    elif transcript:
         t_info = transcript
         for attr, ext in (("srt_path", ".srt"), ("json_path", ".transcript.json")):
             saved = final_path.with_suffix(ext)
@@ -415,8 +444,38 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
             text=t_info.text, url=url, args=args, config=config,
             content_type=content_type, folder_key=folder_key,
             default_folder=default_folder, output_path=final_path.with_suffix(".summary.md"),
-            media_path=final_path, meta=meta,
+            media_path=final_path, meta=meta, segments=t_info.segments,
         )
+
+
+def _earlier_transcript(path: Path, args: argparse.Namespace):
+    """The transcript saved with a file, unless this run asks for a different one."""
+    from grab.transcribe import load_transcript
+    if args.again or args.transcribe_backend or args.transcribe_model:
+        return None
+    found = load_transcript(path)
+    return found if found and (not args.language or args.language == found.language) else None
+
+
+@contextmanager
+def _saved(info, path: str | Path | None, args: argparse.Namespace, label: str = "saved",
+           resumes: bool = True) -> Iterator[None]:
+    """Do more with a finished file, then report it. When that fails the file
+    is still there, and this makes sure the user knows."""
+    report = path and not args.json
+    if report and (args.transcribe or args.summarize or args.vault):
+        log_file(label, path)  # already now, because the rest can take a while
+    try:
+        yield
+    except Exception:
+        print(info.to_json())
+        if report:
+            log("the file above was saved, only the steps after it failed."
+                + (" Running the same command again continues from there" if resumes else ""))
+        raise
+    print(info.to_json())
+    if report:
+        log_file(label, path)
 
 
 def run_pdf(url: str, args: argparse.Namespace, config: dict) -> None:
@@ -427,19 +486,16 @@ def run_pdf(url: str, args: argparse.Namespace, config: dict) -> None:
     pdf_info = process_pdf(url, out_dir)
     final_path = Path(pdf_info.path)
 
-    if args.summarize or args.vault:
-        meta = pdf_info.metadata or {}
-        meta["source"] = url
-        _summarize_to_vault(
-            text=pdf_info.text, url=url, args=args, config=config,
-            content_type="pdf-note", folder_key="obsidian_pdf_folder",
-            default_folder="reference/documents", output_path=final_path.with_suffix(".summary.md"),
-            meta=meta, media_path=final_path,
-        )
-
-    print(pdf_info.to_json())
-    if not args.json:
-        log_file("saved", final_path)
+    with _saved(pdf_info, final_path, args):
+        if args.summarize or args.vault:
+            meta = pdf_info.metadata or {}
+            meta["source"] = url
+            _summarize_to_vault(
+                text=pdf_info.text, url=url, args=args, config=config,
+                content_type="pdf-note", folder_key="obsidian_pdf_folder",
+                default_folder="reference/documents", output_path=final_path.with_suffix(".summary.md"),
+                meta=meta, media_path=final_path,
+            )
 
 
 def run_image(url: str, args: argparse.Namespace, config: dict) -> None:
@@ -500,29 +556,26 @@ def run_article(url: str, args: argparse.Namespace, config: dict) -> None:
         if saved:
             article_info.pdf_path = str(saved)
 
-    if args.summarize or args.vault:
-        meta = {
-            "title": article_info.title, "author": article_info.author,
-            "date": article_info.date, "sitename": article_info.sitename,
-            "source": url,
-        }
-        if article_info.archive_url:
-            meta["archive_url"] = article_info.archive_url
-        if article_info.pdf_path:
-            meta["pdf_path"] = article_info.pdf_path
-        output_path = Path(article_info.path).with_suffix(".summary.md") if article_info.path else None
-        _summarize_to_vault(
-            text=article_info.text, url=url, args=args, config=config,
-            content_type="article-note", folder_key="obsidian_article_folder",
-            default_folder="reference/articles", output_path=output_path,
-            meta=meta,
-        )
-
-    print(article_info.to_json())
     if not args.json:
         log(f"extracted: {article_info.title or url}")
-        if article_info.path:
-            log_file("saved", article_info.path)
+    with _saved(article_info, article_info.path, args):
+        if args.summarize or args.vault:
+            meta = {
+                "title": article_info.title, "author": article_info.author,
+                "date": article_info.date, "sitename": article_info.sitename,
+                "source": url,
+            }
+            if article_info.archive_url:
+                meta["archive_url"] = article_info.archive_url
+            if article_info.pdf_path:
+                meta["pdf_path"] = article_info.pdf_path
+            output_path = Path(article_info.path).with_suffix(".summary.md") if article_info.path else None
+            _summarize_to_vault(
+                text=article_info.text, url=url, args=args, config=config,
+                content_type="article-note", folder_key="obsidian_article_folder",
+                default_folder="reference/articles", output_path=output_path,
+                meta=meta,
+            )
 
 
 def run_podcast(url: str, args: argparse.Namespace, config: dict) -> None:
@@ -532,28 +585,26 @@ def run_podcast(url: str, args: argparse.Namespace, config: dict) -> None:
     out_dir = get_output_dir(args.dir, config, "podcasts")
     pod_info = process_podcast(url, out_dir)
 
-    if pod_info.path and (args.transcribe or args.summarize or args.vault):
-        audio_path = Path(pod_info.path)
-        meta = {k: v for k, v in {
-            "title": pod_info.title, "show": pod_info.show, "date": pod_info.date,
-            "duration": pod_info.duration, "description": pod_info.description,
-        }.items() if v}
-        # The episode, not the feed: notes are matched by source, and a feed
-        # URL would make each new episode replace the previous one's note.
-        source = pod_info.episode_url or url
-        meta["source"] = source
-        _run_transcribe_summarize(audio_path, source, args, config, content_type="podcast-note",
-                                  folder_key="obsidian_podcast_folder",
-                                  default_folder="reference/podcasts", extra_meta=meta)
-
-    print(pod_info.to_json())
     if not args.json:
         log(f"podcast: {pod_info.title or url}")
-        if pod_info.path:
-            log_file("saved", pod_info.path)
+    with _saved(pod_info, pod_info.path, args):
+        if pod_info.path and (args.transcribe or args.summarize or args.vault):
+            audio_path = Path(pod_info.path)
+            meta = {k: v for k, v in {
+                "title": pod_info.title, "show": pod_info.show, "date": pod_info.date,
+                "duration": pod_info.duration, "description": pod_info.description,
+            }.items() if v}
+            # The episode, not the feed: notes are matched by source, and a feed
+            # URL would make each new episode replace the previous one's note.
+            source = pod_info.episode_url or url
+            meta["source"] = source
+            _run_transcribe_summarize(audio_path, source, args, config, content_type="podcast-note",
+                                      folder_key="obsidian_podcast_folder",
+                                      default_folder="reference/podcasts", extra_meta=meta,
+                                      reused=pod_info.reused)
 
 
-def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace, config: dict) -> None:
+def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace, config: dict) -> list[Path]:
     """Handle gallery/carousel downloads (multiple images/videos)."""
     import json as json_mod
     # All items share the same uploader
@@ -573,14 +624,14 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
         if final_path is None:
             final_path = output or make_output_path(url, downloaded_path, out_dir, config,
                                                     username=uploader, stem_suffix=suffix_num)
-            shutil.copy2(downloaded_path, final_path)
+            copy_file(downloaded_path, final_path)
 
-        final_info = probe(final_path)
-        results.append(final_info.to_dict())
+        results.append(final_path)
         if not args.json:
             log_file("saved", final_path)
 
-    print(json_mod.dumps(results, indent=2))
+    print(json_mod.dumps([probe(path).to_dict() for path in results], indent=2))
+    return results
 
 
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
@@ -594,6 +645,27 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
 
     content_type = detect(url)
     log(f"detected: {content_type}")
+    post = None
+    if _wants_post(args):
+        if not post_id(url):
+            raise ValueError("--post works on links to a post on X, like https://x.com/name/status/123")
+        post = run_post(url, args, config)
+        if not _wants_media_of_post(args):
+            return
+        if not post.media:
+            log("this post has no video or photos to save besides the picture")
+            return
+        args = argparse.Namespace(**{**vars(args), "output": None})
+    elif post_id(url):
+        post = _look_up(url, config)
+        if post and _is_only_text(post):
+            log("this post has no video or photos, saving a picture of it")
+            run_post(url, args, config, post)
+            return
+    if args.items:
+        if content_type != MEDIA:
+            raise ValueError(f"--items works on playlists, channels and albums, and this is a {content_type} link")
+        return run_playlist(url, args, config)
     if content_type != MEDIA:
         if clip:
             raise ValueError(f"--clip works on video and audio links, and this is a {content_type} link")
@@ -622,11 +694,158 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     quality = args.quality or config.get("default_quality") or "1080"
     cobalt = args.cobalt or config.get("cobalt_api") or None
     cookies = config.get("cookies_from_browser", "")
+
+    options = _file_options(args, config, quality, clip, out_dir)
+    earlier = [] if args.again else history.find(url, options)
+    if earlier:
+        log("already have this, not downloading it again (--again does)")
+        return _reuse(earlier, url, args, config)
+
     # Everything worth keeping is written to out_dir, so the raw download can go.
     with temp_dir() as tmp:
         result = download(url=url, output_dir=tmp, cobalt_api=cobalt, quality=quality,
-                          audio_only=args.audio_only, cookies_from_browser=cookies, clip=clip)
-        _finish_media(result, url, out_dir, args, config, clip=clip)
+                          audio_only=args.audio_only, cookies_from_browser=cookies, clip=clip,
+                          title=post.title or post.handle if post else "")
+        _finish_media(result, url, out_dir, args, config, clip=clip,
+                      on_saved=lambda files: history.add(url, options, files))
+
+
+def _wants_post(args: argparse.Namespace) -> bool:
+    return args.post or args.post_gif or args.full_links
+
+
+def _wants_media_of_post(args: argparse.Namespace) -> bool:
+    return any((args.post_media, args.transcribe, args.summarize, args.vault, args.gif, args.audio_only, args.captions))
+
+
+def _look_up(url: str, config: dict) -> Post | None:
+    from grab.post import fetch
+    try:
+        return fetch(url, config.get("cookies_from_browser", ""))
+    except PostError as e:
+        log(f"warning: {e}")
+        return None
+
+
+def _is_only_text(post: Post) -> bool:
+    """Whether there is nothing to download in a post on X.
+
+    yt-dlp opens the first link in such a post to look for a video there. That
+    is fine for the sites grab knows, but not for any address someone posts.
+    """
+    from grab.detect import MEDIA, detect_from_url
+    return not post.media and not (post.links and detect_from_url(post.links[0].full) == MEDIA)
+
+
+def run_post(url: str, args: argparse.Namespace, config: dict, post: Post | None = None) -> Post:
+    """Save a post on X as a picture, and as a GIF if asked to."""
+    import json
+
+    from grab.post import fetch
+    from grab.postcard import draw
+
+    theme = args.post_theme or config.get("post_theme") or THEMES[0]
+    if theme not in THEMES:
+        raise ValueError(f"post_theme is '{theme}', but can only be {', '.join(THEMES)}")
+    if theme == omarchy.NAME:
+        theme = omarchy.current()
+        if not theme:
+            raise ValueError("no Omarchy theme was found here, so use --post-theme light or dark")
+    clip = parse_range(args.clip) if args.clip else ClipRange(0)
+    seconds = args.post_gif_seconds if clip.end is None else clip.end - clip.start
+    if args.post_gif and not 1 <= seconds <= 60:
+        raise ValueError("the GIF of a post can take 1 to 60 seconds")
+
+    post = post or fetch(url, config.get("cookies_from_browser", ""))
+    if post.needed_login:
+        log("X does not show this post to everyone, so your saved login was used")
+    log(f"post: {post.name} (@{post.handle})" + (f", {post.time.astimezone():%Y-%m-%d}" if post.time else ""))
+    if post.links:
+        log("links in this post (none was opened):")
+        for link in post.links:
+            log(f"  {link.full}" + (f"  <- {link.warning}" if link.warning else ""))
+    has_gif = args.post_gif and bool(post.videos)
+    if args.post_gif and not has_gif:
+        log("warning: this post has no video, so there is only the picture")
+
+    out_dir = get_output_dir(args.dir, config, "posts")
+    preset = None if args.no_compress else args.preset or config.get("default_preset") or None
+    options = {"post": [theme, args.full_links], "gif": [clip.start, seconds, args.gif_fps] if has_gif else None,
+               "preset": str(preset).lower() if preset else None,
+               "to": str(Path(args.output).absolute() if args.output else out_dir.absolute())}
+    files = [] if args.again else history.find(url, options)
+    if files:
+        log("already have this picture, not making it again (--again does)")
+    else:
+        files = _draw_post(draw, post, url, out_dir, args, config, has_gif, theme=theme, full_links=args.full_links,
+                           start=clip.start, seconds=seconds, fps=args.gif_fps,
+                           max_bytes=resolve_preset(preset).max_bytes if preset else None)
+        history.add(url, options, files)
+    details = {"path": str(files[0]), **({"gif_path": str(files[1])} if has_gif else {}), "post": post.to_dict()}
+    print(json.dumps(add_folder_paths(details, "path", "gif_path"), indent=2))
+    if not args.json:
+        for label, path in zip(("saved", "saved gif"), files, strict=False):
+            log_file(label, path)
+    return post
+
+
+def _draw_post(draw: Callable, post: Post, url: str, out_dir: Path, args: argparse.Namespace, config: dict,
+               has_gif: bool, **look) -> list[Path]:
+    output = Path(args.output) if args.output else None
+    with temp_dir() as tmp:
+        picture = tmp / f"{sanitize_filename(post.title, fallback=post.handle)}.png"
+        gif = picture.with_suffix(".gif") if has_gif else None
+        draw(post, picture, gif, **look)
+        named = output.with_suffix(".png") if output else None
+        final = process_media(probe(picture), url, picture, out_dir, args, config, username=post.handle,
+                              output=named, stem_suffix="_post")
+        if final is None:
+            final = named or make_output_path(url, picture, out_dir, config, username=post.handle, stem_suffix="_post")
+            copy_file(picture, final)
+        if not gif:
+            return [final]
+        target = output.with_suffix(".gif") if output else deduplicate(final.with_suffix(".gif"))
+        copy_file(gif, target)
+        return [final, target]
+
+
+def run_playlist(url: str, args: argparse.Namespace, config: dict) -> None:
+    """Get the chosen videos of a list, each as if its own link had been given."""
+    from grab.playlist import pick
+    log("reading the list...")
+    found = pick(url, args.items, config.get("cookies_from_browser", ""))
+    log(f"list: {found.title or url}, {len(found.entries)} to get")
+    single = argparse.Namespace(**{**vars(args), "items": None})
+    failed = run_many([e.url for e in found.entries], single, config)
+    if failed:
+        raise RuntimeError(f"{failed} of {len(found.entries)} videos failed. "
+                           "Running the same command again only gets the missing ones")
+
+
+def _file_options(args: argparse.Namespace, config: dict, quality: str, clip: ClipRange | None, out_dir: Path) -> dict:
+    """Everything that shapes the saved file. The same link with the same
+    options gives the same file."""
+    preset = None if args.no_compress else args.preset or config.get("default_preset") or None
+    options = {
+        "quality": normalize_quality(quality), "audio": args.audio_only, "clip": clip.label if clip else None,
+        "preset": str(preset).lower() if preset else None, "keep": args.keep,
+        "gif": [args.gif_fps, args.gif_width] if args.gif else None,
+        "captions": args.captions and [args.language, args.transcribe_model],
+        "to": str(Path(args.output).absolute() if args.output else out_dir.absolute()),
+    }
+    return {k: v for k, v in options.items() if v}
+
+
+def _reuse(files: list[Path], url: str, args: argparse.Namespace, config: dict) -> None:
+    """Carry on with files that an earlier run saved."""
+    import json
+    if len(files) > 1:
+        for path in files:
+            if not args.json:
+                log_file("saved", path)
+        print(json.dumps([probe(path).to_dict() for path in files], indent=2))
+    else:
+        _after_saving(files[0], url, args, config, reused=True)
 
 
 def run_local(source: Path, clip: ClipRange | None, args: argparse.Namespace, config: dict) -> None:
@@ -674,7 +893,7 @@ def _add_captions(info, url: str, args: argparse.Namespace, config: dict):
 
 
 def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, config: dict,
-                  clip: ClipRange | None = None) -> None:
+                  clip: ClipRange | None = None, on_saved: Callable[[list[Path]], None] = lambda files: None) -> None:
     """Turn a finished download into the files the user asked for."""
     # Gallery/carousel: multiple files
     if isinstance(result, list):
@@ -682,7 +901,7 @@ def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, con
             raise ValueError("--clip needs a post with a single video")
         if args.captions:
             log("warning: --captions does not apply to posts with several items, ignoring it")
-        _run_gallery(result, url, out_dir, args, config)
+        on_saved(_run_gallery(result, url, out_dir, args, config))
         return
 
     info, transcript = result, None
@@ -705,13 +924,13 @@ def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, con
         final_path = compressed
         if args.keep:
             keep_path = final_path.with_stem(final_path.stem + "_original").with_suffix(downloaded_path.suffix)
-            shutil.copy2(downloaded_path, keep_path)
+            copy_file(downloaded_path, keep_path)
             log_file("original kept", keep_path)
     else:
         final_path = output or make_output_path(url, downloaded_path, out_dir, config, username=uploader,
                                                 stem_suffix=stem_suffix)
         if final_path != downloaded_path:
-            shutil.copy2(downloaded_path, final_path)
+            copy_file(downloaded_path, final_path)
 
     # Copy .info.json sidecar next to final file (enables metadata for notes)
     for sj in downloaded_path.parent.glob("*.info.json"):
@@ -729,19 +948,23 @@ def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, con
         source = downloaded_path if gif_path == final_path else final_path
         gif_info = to_gif(input_path=source, output_path=gif_path, fps=args.gif_fps,
                           width=args.gif_width, max_bytes=max_bytes)
-        print(gif_info.to_json())
-        if not args.json:
-            log_file("saved gif", gif_path)
-        return
+        on_saved([Path(gif_path)])
+        with _saved(gif_info, gif_path, args, "saved gif"):
+            return
 
+    on_saved([final_path])
+    _after_saving(final_path, url, args, config, transcript=transcript)
+
+
+def _after_saving(final_path: Path, url: str, args: argparse.Namespace, config: dict,
+                  transcript=None, reused: bool = False) -> None:
+    """Report the saved file, then transcribe and summarize it if asked to."""
     final_info = probe(final_path)
-    # Images and gifs have no audio track, so nothing to transcribe or summarize.
-    if final_info.media_type in ("video", "audio"):
-        _run_transcribe_summarize(final_path, url, args, config, transcript=transcript)
-
-    print(final_info.to_json())
+    with _saved(final_info, final_path, args, resumes=not url.startswith("file:")):
+        # Images and gifs have no audio track, so nothing to transcribe or summarize.
+        if final_info.media_type in ("video", "audio"):
+            _run_transcribe_summarize(final_path, url, args, config, transcript=transcript, reused=reused)
     if not args.json:
-        log_file("saved", final_path)
         # Discoverability nudge: big file, no size target anywhere in play.
         if (final_info.size_bytes > 10 * MB
                 and not (args.preset or config.get("default_preset"))):
@@ -749,20 +972,30 @@ def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, con
                     "or -p 25MB. 'grab presets' lists targets"))
 
 
-def run_batch(batch_file: str, args: argparse.Namespace, config: dict) -> None:
+def run_batch(batch_file: str, args: argparse.Namespace, config: dict) -> int:
+    """Run every link in a file. Returns how many failed."""
     lines = sys.stdin.read().splitlines() if batch_file == "-" else Path(batch_file).read_text().splitlines()
-    urls = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+    return run_many([l.strip() for l in lines if l.strip() and not l.strip().startswith("#")], args, config)
+
+
+def run_many(urls: list[str], args: argparse.Namespace, config: dict) -> int:
+    """Run several links one after the other. Returns how many failed."""
+    if args.output and len(urls) > 1:
+        raise ValueError("-o names a single file, so it cannot be used with several links. Use -d for a folder")
     log(f"batch: {len(urls)} URLs to process")
-    failed = 0
+    failed = []
     for i, url in enumerate(urls, 1):
         log(f"[{i}/{len(urls)}] {url}")
         try:
             run_single(url, args, config)
-        except Exception as e:
-            failed += 1
+        except Exception as e:  # noqa: BLE001 - one bad link must not stop the rest
+            failed.append(url)
             log(f"error processing {url}: {_describe_error(e)}")
     if failed:
-        log(f"warning: {failed} of {len(urls)} URLs failed")
+        log(f"warning: {len(failed)} of {len(urls)} URLs failed:")
+        for url in failed:
+            log(f"  {url}")
+    return len(failed)
 
 
 # Subcommand dispatch table
@@ -779,6 +1012,7 @@ _SUBCOMMANDS = {
     "cobalt": ("grab.cobalt", "main", "grab-cobalt"),
     "archive": ("grab.archive", "main", "grab-archive"),
     "presets": ("grab.presets", "main", "grab-presets"),
+    "post": ("grab.post", "main", "grab-post"),
     "doctor": ("grab.doctor", "main", "grab-doctor"),
     "tags": ("grab.tags", "main", "grab tags"),
     "ui": ("grab.tui", "main", "grab ui"),
@@ -821,7 +1055,7 @@ def main() -> None:
         argcomplete.autocomplete(parser)
     except ImportError:
         pass
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     grab.set_verbose(args.verbose)
     if getattr(args, "no_color", False):
         grab.disable_color()
@@ -856,18 +1090,29 @@ def main() -> None:
         normalize_quality(args.quality or config.get("default_quality") or "1080")
         if args.clip:
             parse_range(args.clip)
+        if args.items:
+            parse_items(args.items)
+        if args.vault and not config.get("obsidian_vault"):
+            raise ValueError("--vault needs to know where your vault is. "
+                             "Run: grab config set obsidian_vault /path/to/vault")
     except ValueError as e:
         log(f"error: {e}")
         sys.exit(2)
 
-    if not args.batch and not args.url:
+    if not args.batch and not args.urls:
         parser.print_help()
         sys.exit(1)
+    # Without this a terminated job leaves its programs running and its
+    # temporary files behind.
+    signal.signal(signal.SIGTERM, _terminated)
     try:
         if args.batch:
-            run_batch(args.batch, args, config)
+            failed = run_batch(args.batch, args, config)
+        elif len(args.urls) > 1:
+            failed = run_many(args.urls, args, config)
         else:
-            run_single(args.url, args, config)
+            failed = run_single(args.urls[0], args, config) or 0
+        sys.exit(1 if failed else 0)
     except KeyboardInterrupt:
         log("interrupted")
         sys.exit(130)
@@ -877,6 +1122,11 @@ def main() -> None:
         log(f"error: {_describe_error(e)}")
         log("(run with -v for the full traceback)")
         sys.exit(1)
+
+
+def _terminated(*_) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # once is enough; let the cleanup finish
+    sys.exit(143)
 
 
 def _describe_error(e: Exception) -> str:

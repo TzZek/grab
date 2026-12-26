@@ -19,7 +19,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from grab import dim, log, vlog, log_file
+from grab import log, log_file, progress, vlog
 from grab.util import add_folder_paths, parse_srt
 
 DEFAULT_PROMPT = """You are summarizing a video transcript into a thorough reference note.
@@ -302,6 +302,18 @@ def _parse_tags_from_summary(text: str) -> tuple[str, list[str]]:
     return summary, tags
 
 
+def _tags_from_summary(summary: str, taxonomy: str, backend: str, **kwargs) -> list[str]:
+    """Pick tags from the taxonomy with the summary model. [] if that fails."""
+    prompt = f"Read this summary.\n\n{summary[:6000]}\n\nDo not write a new summary.{_tag_instruction(taxonomy)}"
+    try:
+        _, tags = _parse_tags_from_summary(_quiet_call(backend, prompt=prompt, num_ctx=8192, **kwargs))
+    except Exception as e:  # noqa: BLE001 - tags are optional; never fail the note over them
+        log(f"warning: no tags ({e})")
+        return []
+    allowed = {_normalize_tag(t) for t in taxonomy.split(",")}
+    return [t for t in tags if t in allowed]
+
+
 TITLE_MAX_CHARS = 60
 
 _TITLE_PROMPT = """Write a plain, accurate title for the {kind} summarized below.
@@ -457,10 +469,10 @@ class _StreamProgress:
         self.chars = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._tty = sys.stderr.isatty()
+        self._live = sys.stderr.isatty() or progress.for_ui()
 
     def begin(self) -> None:
-        if self._tty:
+        if self._live:
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
 
@@ -473,9 +485,8 @@ class _StreamProgress:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-        if self._tty:
-            sys.stderr.write("\r\033[K")
-            sys.stderr.flush()
+        if self._live:
+            progress.clear()
         elapsed = time.monotonic() - self.start
         if self.tokens > 0:
             rate = self.tokens / elapsed if elapsed > 0 else 0.0
@@ -488,12 +499,11 @@ class _StreamProgress:
     def _render(self) -> None:
         elapsed = time.monotonic() - self.start
         if self.tokens == 0:
-            msg = f"  [warming up... {elapsed:.1f}s]"
+            msg = f"summarizing  loading the model  {elapsed:.0f}s"
         else:
             rate = self.tokens / elapsed if elapsed > 0 else 0.0
-            msg = f"  [{self.tokens} tokens, {elapsed:.1f}s, {rate:.1f} tok/s]"
-        sys.stderr.write(f"\r\033[K{dim(msg)}")
-        sys.stderr.flush()
+            msg = f"summarizing  {self.tokens} tokens  {rate:.1f} tok/s"
+        progress.show(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -507,8 +517,8 @@ def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, *
         raise RuntimeError("ollama not installed. Install: pip install ollama")
     model = model or "llama3.2"
     log(f"summarizing with ollama ({model})...")
-    progress = _StreamProgress()
-    progress.begin()
+    stream_progress = _StreamProgress()
+    stream_progress.begin()
     parts: list[str] = []
     try:
         stream = ollama.chat(
@@ -522,9 +532,9 @@ def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, *
             content = chunk.get("message", {}).get("content", "")
             if content:
                 parts.append(content)
-                progress.update(content)
+                stream_progress.update(content)
     finally:
-        progress.end()
+        stream_progress.end()
     return "".join(parts)
 
 
@@ -536,8 +546,8 @@ def _summarize_anthropic(prompt: str, model: str, **_) -> str:
     model = model or "claude-sonnet-5-6"
     log(f"summarizing with anthropic ({model})...")
     client = anthropic.Anthropic()
-    progress = _StreamProgress()
-    progress.begin()
+    stream_progress = _StreamProgress()
+    stream_progress.begin()
     parts: list[str] = []
     try:
         with client.messages.stream(
@@ -548,9 +558,9 @@ def _summarize_anthropic(prompt: str, model: str, **_) -> str:
             for delta in stream.text_stream:
                 if delta:
                     parts.append(delta)
-                    progress.update(delta)
+                    stream_progress.update(delta)
     finally:
-        progress.end()
+        stream_progress.end()
     return "".join(parts)
 
 
@@ -562,8 +572,8 @@ def _summarize_openai(prompt: str, model: str, **_) -> str:
     model = model or "gpt-4o-mini"
     log(f"summarizing with openai ({model})...")
     client = openai.OpenAI()
-    progress = _StreamProgress()
-    progress.begin()
+    stream_progress = _StreamProgress()
+    stream_progress.begin()
     parts: list[str] = []
     try:
         stream = client.chat.completions.create(
@@ -575,9 +585,9 @@ def _summarize_openai(prompt: str, model: str, **_) -> str:
             delta = chunk.choices[0].delta.content or ""
             if delta:
                 parts.append(delta)
-                progress.update(delta)
+                stream_progress.update(delta)
     finally:
-        progress.end()
+        stream_progress.end()
     return "".join(parts)
 
 
@@ -590,8 +600,8 @@ def _summarize_openai_compatible(prompt: str, model: str, api_base: str = "", ap
     model = model or "default"
     log(f"summarizing with openai-compatible ({base_url}, {model})...")
     client = openai.OpenAI(base_url=base_url, api_key=api_key or "not-needed")
-    progress = _StreamProgress()
-    progress.begin()
+    stream_progress = _StreamProgress()
+    stream_progress.begin()
     parts: list[str] = []
     try:
         stream = client.chat.completions.create(
@@ -603,9 +613,9 @@ def _summarize_openai_compatible(prompt: str, model: str, api_base: str = "", ap
             delta = chunk.choices[0].delta.content or ""
             if delta:
                 parts.append(delta)
-                progress.update(delta)
+                stream_progress.update(delta)
     finally:
-        progress.end()
+        stream_progress.end()
     return "".join(parts)
 
 
@@ -680,7 +690,8 @@ def summarize(
                 context=context,
             )
         except DecisionError as e:
-            log(f"warning: decision tagger unavailable ({e}); tags skipped")
+            log(f"warning: decision tagger unavailable ({e}); asking the summary model for tags instead")
+            tags = _tags_from_summary(summary, taxonomy, backend, model=model, api_base=api_base, api_key=api_key)
 
     if output_path:
         output_path = Path(output_path)

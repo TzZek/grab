@@ -8,15 +8,14 @@ Outputs JSON to stdout with the compressed file path and metadata.
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 from pathlib import Path
 
 from grab import MediaInfo, log
 from grab.presets import Preset, resolve_preset
 from grab.probe import probe
-from grab.util import human_size
-
+from grab.progress import run_ffmpeg
+from grab.util import human_size, partial
 
 # Below this a video stream is not worth having; the budget goes to audio.
 _MIN_VIDEO_KBPS = 40
@@ -110,14 +109,15 @@ def compress(
         video_kbps, out_audio_kbps = _plan_bitrates(total_kbps, audio_kbps, has_video, has_audio)
         if video_kbps:
             log(f"compressing: {video_kbps}k video, {out_audio_kbps}k audio, {duration:.0f}s")
-            _encode_video(input_path, output_path, video_kbps, out_audio_kbps, max_w, max_h)
+            _encode_video(input_path, output_path, video_kbps, out_audio_kbps, max_w, max_h, duration)
         else:
             if has_video and attempt == 0:
                 log(f"warning: {human_size(target_bytes)} is too small for {duration / 60:.0f} minutes of video, "
                     "keeping audio only")
             log(f"compressing: {out_audio_kbps}k audio, {duration:.0f}s")
-            _run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-vn",
-                         *_audio_args(output_path, out_audio_kbps), str(output_path)])
+            with partial(output_path) as part:
+                run_ffmpeg(["-i", str(input_path), "-map", "0:a:0", "-vn",
+                            *_audio_args(output_path, out_audio_kbps), str(part)], "compressing", duration)
         size = output_path.stat().st_size
         if size <= target_bytes:
             break
@@ -134,7 +134,7 @@ def compress(
 
 
 def _encode_video(input_path: Path, output_path: Path, video_kbps: int, audio_kbps: int,
-                  max_w: int, max_h: int) -> None:
+                  max_w: int, max_h: int, duration: float) -> None:
     """Two-pass x264 encode at the given bitrates."""
     scale_filter = (
         f"scale='min({max_w},iw)':'min({max_h},ih)'"
@@ -159,16 +159,10 @@ def _encode_video(input_path: Path, output_path: Path, video_kbps: int, audio_kb
             "-vf", scale_filter,
             "-passlogfile", str(Path(tmp) / "pass"),
         ]
-        _run_ffmpeg([*common, "-pass", "1", "-an", "-f", "null", os.devnull])
+        run_ffmpeg([*common, "-pass", "1", "-an", "-f", "null", os.devnull], "compressing 1/2", duration)
         audio = _audio_args(output_path, audio_kbps) if audio_kbps else ["-an"]
-        _run_ffmpeg([*common, "-pass", "2", *audio, str(output_path)])
-
-
-def _run_ffmpeg(args: list[str]) -> None:
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", *args]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed:\n{result.stderr}")
+        with partial(output_path) as part:
+            run_ffmpeg([*common, "-pass", "2", *audio, str(part)], "compressing 2/2", duration)
 
 
 def main() -> None:

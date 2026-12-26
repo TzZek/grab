@@ -7,8 +7,8 @@ import tempfile
 from pathlib import Path
 
 from grab import log
-from grab.clip import run_ffmpeg
 from grab.probe import probe
+from grab.progress import run_ffmpeg
 
 
 def split_segments(segments: list[dict], max_chars: int) -> list[dict]:
@@ -55,7 +55,8 @@ def burn(video: Path, segments: list[dict]) -> Path:
         part = Path(tmp) / "out.mp4"
         run_ffmpeg(["-i", str(video.resolve()), "-vf", f"subtitles=captions.srt:force_style='{style}'",
                     "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", str(part)], cwd=Path(tmp))
+                    "-c:a", "aac", "-b:a", "192k", str(part)],
+                   "adding captions", info.duration_seconds, cwd=Path(tmp))
         shutil.move(part, output)
     if output != video:
         video.unlink()

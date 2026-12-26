@@ -1,6 +1,6 @@
 # grab
 
-Download, compress, transcribe, and summarize media. Modular Python CLI — each module is under 300 lines and independently runnable.
+Download, compress, transcribe, and summarize media. Modular Python CLI: each module is independently runnable.
 
 ## Install
 
@@ -20,7 +20,7 @@ $ grab doctor
   [ ok ] ffmpeg           /usr/bin/ffmpeg
   [ ok ] yt-dlp           2026.11.23 (bundled)
   [FAIL] ollama model     qwen3.8:27b not pulled; run: ollama pull qwen3.8:27b
-  [warn] decision tagger  not reachable at http://localhost:8009; tags will be skipped
+  [warn] decision tagger  kev:9b-q8_0 not pulled, so the summary model picks the tags; run: ollama pull kev:9b-q8_0
 ```
 
 ### Optional dependencies
@@ -75,19 +75,18 @@ Kev family) for a calibrated probability per tag. Decision models return typed
 answers rather than text, so there is nothing to parse and no invented tags.
 
 ```bash
-# Run Kev-9B locally (Apache 2.0, ~20GB VRAM in bf16, CUDA/ROCm/MLX)
-git clone https://github.com/jaredpalmer/kev.git && cd kev
-uv sync --extra serve
-python -m kev.serve --run jaredpalmer/kev-9b --port 8009
+# Kev-9B runs in Ollama 0.40.4 or later (Apache 2.0, 9.5 GB; kev:4b-q8_0 is half that)
+ollama pull kev:9b-q8_0
 
 grab config set auto_tags_taxonomy "security, ai, devops, cloud, privacy"
 grab config set tags_backend decision          # llm (default) or decision
-grab config set tags_api_base http://localhost:8009
 grab config set tags_threshold 0.5             # min probability for a tag
 ```
 
-If the decision endpoint is down, grab logs a warning and the note is written
-without tags rather than failing.
+Content that fits none of your topics gets no topic tags. Another server with the
+same `/v1/systemone` API (Jev, or Kev's own) works too: set `tags_api_base`, `tags_model`
+and, if it wants one, `tags_api_key`. If the decision endpoint is down, grab logs a warning and asks the summary
+model to pick from the taxonomy instead.
 
 **Other LLM backends** — if you don't want to run models locally:
 
@@ -172,6 +171,12 @@ are always visible. `ctrl+r` (or Enter in the URL field) runs it with output
 streaming in the log pane, `ctrl+y` copies the command to the clipboard for
 use in a shell or script, `ctrl+x` cancels a running job, `ctrl+q` quits.
 
+While a job runs, a line above the buttons shows how far it is. Running another
+link meanwhile puts it in a queue, listed below that line, where waiting jobs can
+be removed. Paste several links at once to queue them all with the same options.
+A link to a playlist, channel or album shows its videos: `space` picks one, `a`
+picks all.
+
 When a job is done, click the saved path in the log to open the file, or "show
 in folder" next to it to see it in your file manager. The same two buttons
 appear above the log for the last saved file, and `ctrl+o` opens it.
@@ -228,9 +233,25 @@ grab "https://twitter.com/user/status/123" --gif -o clip.gif
 # the number is the width, so 1080 means 1080x1920)
 grab "https://youtube.com/watch?v=xyz" -q max
 
-# Batch download
+# Several links, or a file of them
+grab "https://youtu.be/a" "https://youtu.be/b" -p discord
 grab --batch urls.txt -p discord
+
+# Some videos of a playlist, channel or album, or all of them
+grab "https://youtube.com/playlist?list=xyz" --items 1-3,7
+grab "https://youtube.com/playlist?list=xyz" --items all
 ```
+
+A run with several links goes on when one fails, lists the failed ones at the
+end, and exits with status 1. A plain link to a playlist is refused, so that a
+channel with a thousand videos is not downloaded by accident. Streams that are
+still live are refused too, because they would be recorded until they end.
+
+**Nothing is downloaded twice.** The same link with the same options reuses the
+file from the earlier run, and its transcript. So if a summary fails, run the same
+command again and it continues from there, and an interrupted playlist only gets
+what is missing. `--again` downloads anyway. What was downloaded is remembered in
+`~/.local/share/grab/history.jsonl`; delete a file, or the history, to start over.
 
 JSON output keeps `path` as the saved file and also includes `folder_path`, so you can choose whether to open the file itself or just its containing folder. Related file fields such as `text_path`, `srt_path`, and `json_path` get matching `*_folder_path` entries.
 
@@ -257,6 +278,47 @@ work on the clip: `-p`, `--gif`, `-a`, `--transcribe`, `--vault` and so on.
   video at the start of the clip on YouTube and Twitch.
 - Clips need a post with a single video; podcasts, stories, and carousels are not
   supported.
+
+### Posts on X
+
+Save a post as a picture: name, text, photos or a still of the video, the quoted
+post, date and numbers.
+
+```bash
+grab "https://x.com/name/status/123" --post                 # picture of the post
+grab "https://x.com/name/status/123" --post --full-links    # with links written out in full
+grab "https://x.com/name/status/123" --post-gif             # also a GIF in which the video plays, 3 seconds
+grab "https://x.com/name/status/123" --post-gif --post-gif-seconds 6
+grab "https://x.com/name/status/123" --post-gif --clip 0:05-0:09   # that part of the video
+grab "https://x.com/name/status/123" --post --post-media    # also the video or photos themselves
+grab "https://x.com/name/status/123" --post --post-theme dark
+grab "https://x.com/name/status/123" --post --post-theme omarchy   # colors of your current Omarchy theme
+grab post "https://x.com/name/status/123"                   # text and full links as JSON
+```
+
+In the UI these are the "Post" rows, which appear for links to X posts. "Dark mode"
+gives the picture and the GIF a dark look, and "Omarchy theme" the colors of the theme
+your desktop has at that moment (only offered on [Omarchy](https://omarchy.org)). The
+preview follows along when you switch themes. Tick "preview" to see the picture first, exactly as it will be saved. It is redrawn when you
+change the look, and a click opens it in full size. To always start with the preview
+on: `grab config set post_preview true`. If the post has a video, its start
+and end are next to it, and `ctrl+g` plays it. The GIF is only offered then. A post with nothing but text is saved as a
+picture without any flag.
+
+**Links are shown, never opened.** X cuts long links off and hides them behind
+`t.co`, but also says where each one leads. grab lists the full addresses in its
+output, and in the UI as soon as a post is pasted. Short links like `bit.ly/...` get a
+note, because their real destination stays hidden until someone opens them.
+The picture has them cut off, as on X, unless you ask for `--full-links`.
+
+- The picture is drawn by grab from X's own data, not by a screenshot service. That
+  takes an installed Chromium, Chrome or Brave, which gets no network access.
+- Posts are read without logging in. Only if X refuses that is your saved login used
+  (`grab cobalt cookies <browser>`), and the output says so.
+- `-p discord` keeps both the picture and the GIF within that size.
+- `grab config set post_theme dark` makes dark mode the default, `omarchy` the colors of
+  your Omarchy theme. Text and links are made lighter or darker where a theme would leave
+  them hard to read.
 
 ### Supported platforms
 
@@ -494,10 +556,12 @@ source: "https://www.youtube.com/watch?v=aircAruvnKk"
 
 # Transcript: But what is a neural network? | Deep learning chapter 1
 
-This is a 3. It's sloppily written and rendered at an extremely low
-resolution of 28x28 pixels, but your brain has no trouble recognizing
-it as a 3...
+[0:04](https://www.youtube.com/watch?v=aircAruvnKk&t=4s) This is a 3. It's sloppily written and rendered at an extremely low resolution of 28x28 pixels, but your brain has no trouble recognizing it as a 3. ...
 ```
+
+Each paragraph starts with its time. On YouTube, Twitch, Vimeo and Dailymotion the
+time is a link that opens the video at that moment. `grab config set
+transcript_timestamps false` turns this off.
 
 ## Config
 
@@ -563,8 +627,8 @@ grab config set summarize_api_key ""                 # for openai-compatible
 grab config set auto_tags true                       # ask for topic tags
 grab config set auto_tags_taxonomy "security, ai"    # restrict tags to this list
 grab config set tags_backend llm                     # llm (Tags: line) or decision (Jev/Kev API)
-grab config set tags_api_base http://localhost:8009  # decision model endpoint
-grab config set tags_model kev-latest                # decision model name
+grab config set tags_api_base http://localhost:11434 # decision model endpoint (Ollama)
+grab config set tags_model kev:9b-q8_0               # decision model name
 grab config set tags_api_key ""                      # bearer token (Jev cloud)
 grab config set tags_threshold 0.5                   # min per-tag probability
 ```
@@ -581,6 +645,7 @@ grab config set obsidian_folder reference/videos     # subfolder for notes
 ```bash
 grab config set archive_articles true                # auto-submit articles to archive.today
 grab config set pdf_articles true                    # auto-save PDF snapshot of articles
+grab config set post_theme dark                      # look of the pictures of X posts: light, dark, omarchy
 ```
 
 Settings file: `~/.config/grab/config.toml`

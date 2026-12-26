@@ -45,11 +45,11 @@ class InstagramTests(unittest.TestCase):
         gallery.assert_not_called()
 
     @patch("grab.download._ytdlp_cookie_args", return_value=(["--cookies", "session"], None))
-    @patch("grab.download.subprocess.run")
+    @patch("grab.download.run_ytdlp")
     def test_public_retry_omits_session(self, run, cookies):
         video = self.folder / "reel.mp4"
 
-        def attempt(cmd, **kwargs):
+        def attempt(cmd):
             if "--cookies" in cmd:
                 return CompletedProcess(cmd, 1, stderr="Failed to parse JSON")
             video.touch()

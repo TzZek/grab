@@ -14,10 +14,13 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from contextlib import aclosing
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -43,13 +46,20 @@ from textual.widgets import (
     Label,
     RichLog,
     Select,
+    SelectionList,
     Static,
 )
+from textual.widgets.selection_list import Selection
 
-from grab import graphics, opener, preview
+from grab import graphics, omarchy, opener, preview
+from grab.browser import BrowserError
 from grab.clip import ClipRange, clock, parse_range, parse_time
 from grab.detect import ARTICLE, IMAGE, MEDIA, PDF, PODCAST, detect_from_url
+from grab.playlist import items_text
+from grab.post import post_id
+from grab.postcard import Drawings
 from grab.presets import MB, PRESETS
+from grab.progress import MARK
 
 QUALITIES = ["max", "2160", "1440", "1080", "720", "480", "360"]
 CONVERTS = ["jpg", "png", "webp"]
@@ -99,6 +109,12 @@ def copy_to_clipboard(text: str) -> bool:
 
 def _looks_like_url(text: str) -> bool:
     return "://" in text and " " not in text
+
+
+def links_in(text: str) -> list[str]:
+    """The links in a text that is nothing but links, else []."""
+    parts = text.split()
+    return parts if all("://" in part for part in parts) else []
 
 
 def _local_file(uri: str) -> Path | None:
@@ -167,6 +183,38 @@ class Toggle(Static, can_focus=True):
 
     def on_click(self) -> None:
         self.value = not self.value
+
+
+class UrlInput(Input):
+    """The address field. Several links pasted at once all go in."""
+
+    def _on_paste(self, event: events.Paste) -> None:
+        links = links_in(event.text)
+        if len(links) > 1:
+            self.value = " ".join(links)
+            self.cursor_position = len(self.value)
+            event.stop()
+            event.prevent_default()  # which would insert only the first line
+
+
+class VideoList(SelectionList[int]):
+    """The videos of a playlist, to pick from."""
+
+    BINDINGS = [Binding("a", "all", "Pick all")]
+
+    def action_all(self) -> None:
+        if len(self.selected) == self.option_count:
+            self.deselect_all()
+        else:
+            self.select_all()
+
+
+@dataclass
+class Job:
+    """One run of the command line program."""
+    argv: list[str]
+    label: str
+    number: int  # to tell jobs in the queue apart
 
 
 class TimeInput(Input):
@@ -266,6 +314,20 @@ class Picture(Widget):
         return Strip([Segment(line.center(width), self.rich_style)])
 
 
+class Card(Picture):
+    """The post as it would be saved. A click opens it in full size."""
+
+    DEFAULT_CSS = """
+    Card { width: 2fr; }
+    Card.-alone { width: 1fr; }
+    """
+    file: Path | None = None
+
+    def on_click(self) -> None:
+        if self.file:
+            self.app.action_open(self.file.as_uri())
+
+
 class GrabApp(App):
     TITLE = "grab"
     SUB_TITLE = "download, compress, transcribe, summarize"
@@ -289,14 +351,32 @@ class GrabApp(App):
     Input.tiny { width: 6; }
     Input.path { width: 1fr; }
     Select { width: 30; }
+    /* Room for every choice in a terminal of 80 columns. */
+    .-narrow .row > * { margin-right: 0; }
+    .-narrow .row > Label { width: 9; }
+    .-narrow .row > Label.sub { width: auto; margin-left: 1; }
+    .-narrow Select { width: 20; }
+    .-narrow Input.short { width: 10; }
     #url { width: 1fr; }
     #kind { width: 10; content-align: center middle; color: $warning; text-style: bold; }
     #info { padding: 0 1 0 13; height: auto; max-height: 2; color: $text; display: none; }
     #info.-problem { color: $text-muted; }
+    /* Written out in full, so that nothing has to be opened to see where it leads. */
+    #links { padding: 0 1 0 13; height: auto; max-height: 5; overflow-y: auto; color: $warning; display: none; }
     #g-chapters { display: none; }
     #chapter { width: 1fr; max-width: 90; }
     #selected { padding: 0 2; margin-top: 1; height: 1; color: $success; text-style: bold; }
     #preview { padding: 0 2; height: 1; color: $text-muted; }
+    /* The running job and the ones waiting behind it. */
+    #status, #queue { padding: 0 2; height: auto; display: none; }
+    #status { color: $warning; }
+    #queue { max-height: 6; overflow-y: auto; color: $text-muted; }
+    #videos { height: 1fr; min-height: 9; margin: 0 1; border: round $primary-darken-2; border-title-color: $text; display: none; }
+    /* The mark is an X in both states; hide it on the videos that are not picked. */
+    #videos > .selection-list--button { color: $panel; background: $panel; }
+    #videos > .selection-list--button-highlighted { color: $panel; background: $panel; }
+    #videos > .selection-list--button-selected, #videos > .selection-list--button-selected-highlighted {
+        color: $success; background: $panel; text-style: bold; }
     #buttons { height: 1; padding: 0 1; margin: 1 0; }
     #buttons > Button { border: none; height: 1; min-width: 14; margin-right: 1; }
     /* Only there once a job has saved something. */
@@ -308,10 +388,12 @@ class GrabApp(App):
     #log.expanded { height: 1fr; min-height: 8; }
     /* Takes the log's place while open. */
     #frames { height: 1fr; min-height: 9; margin: 0 1; display: none; }
-    #frame-play { display: none; }
+    #frame-pair { width: 3fr; }
+    #frame-post, #frame-play { display: none; }
     /* At the top, so that messages do not cover the pictures. */
     ToastRack { dock: top; align: right top; }
     """
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (104, "-wide")]
     BINDINGS = [
         Binding("ctrl+r", "run", "Run"),
         Binding("ctrl+y", "copy", "Copy command"),
@@ -340,6 +422,17 @@ class GrabApp(App):
         self._chapters: tuple[preview.Chapter, ...] = ()
         self._frames_dismissed = False
         self._saved: Path | None = None  # the last file a job reported
+        self._list: preview.Playlist | None = None  # what the link turned out to be
+        self._queue: list[Job] = []
+        self._job: Job | None = None
+        self._job_count = 0
+        self._job_started = 0.0
+        self._step = ""  # what the job last said about its progress
+        self._cancelled = False
+        self._quit_asked = False
+        self._drawings = Drawings()
+        self._desktop = omarchy.current()  # the colors of the desktop, None without Omarchy
+        self._may_have_video = True  # False once a post turned out to have none
 
     # ---- layout --------------------------------------------------------
 
@@ -348,13 +441,31 @@ class GrabApp(App):
         with Vertical(id="form"):
             with Horizontal(classes="row"):
                 yield Label("URL")
-                yield Input(placeholder="paste a URL (the clipboard is read automatically), or a file path to clip", id="url")
+                yield UrlInput(placeholder="paste one or more URLs (the clipboard is read automatically), or a file path to clip", id="url")
                 yield Static("auto", id="kind")
             yield Static("", id="info", markup=False)
+            yield Static("", id="links", markup=False)
             if self._profiles:
                 with Horizontal(classes="row"):
                     yield Label("Profile")
                     yield Select([(name, name) for name in self._profiles], prompt="none", id="profile")
+
+            with Horizontal(classes="row", id="g-post"):
+                yield Label("Post")
+                yield Toggle("preview", id="post-preview",
+                             value=str(self._config.get("post_preview", "false")).lower() == "true")
+                yield Toggle("picture", id="post")
+                yield Toggle("GIF of the video", id="post-gif")
+                yield Label("seconds", classes="sub", id="post-seconds-label")
+                yield Input(placeholder="3", id="post-seconds", classes="tiny", type="number")
+
+            with Horizontal(classes="row", id="g-post-look"):
+                yield Label("")
+                yield Toggle("dark mode", id="post-dark", value=self._config.get("post_theme") == "dark")
+                yield Toggle("Omarchy theme", id="post-omarchy",
+                             value=self._config.get("post_theme") == omarchy.NAME and self._desktop is not None)
+                yield Toggle("full links", id="full-links")
+                yield Toggle("save media", id="post-media")
 
             with Horizontal(classes="row", id="g-size"):
                 yield Label("Size")
@@ -371,6 +482,7 @@ class GrabApp(App):
                 yield Label("Video")
                 yield Select([(q if q == "max" else f"{q}p", q) for q in QUALITIES], prompt="default quality", id="quality")
                 yield Toggle("audio only (mp3)", id="audio-only")
+                yield Toggle("download again", id="again")
 
             with Horizontal(classes="row", id="g-clip"):
                 yield Label("Clip")
@@ -417,6 +529,8 @@ class GrabApp(App):
         # Both echo user input, where "[...]" is text and not markup.
         yield Static("", id="selected", markup=False)
         yield Static("", id="preview", markup=False)
+        yield Static("", id="status", markup=False)
+        yield Static("", id="queue", markup=False)
         with Horizontal(id="buttons"):
             yield Button("▶ Run  ctrl+r", id="run", variant="success")
             yield Button("Copy command  ctrl+y", id="copy")
@@ -424,18 +538,19 @@ class GrabApp(App):
             yield Button("Show in folder", id="folder", variant="primary")
             yield Button("Quit  ctrl+q", id="quit")
         with Horizontal(id="frames"):
-            yield Picture(id="frame-start")
-            yield Picture(id="frame-end")
-            yield Picture(id="frame-play")
+            yield Card(id="frame-post")
+            with Horizontal(id="frame-pair"):
+                yield Picture(id="frame-start")
+                yield Picture(id="frame-end")
+                yield Picture(id="frame-play")
+        yield VideoList(id="videos")
         yield RichLog(id="log", wrap=True, markup=False, highlight=False)
         yield Footer()
 
     def on_mount(self) -> None:
         url = self._initial_url
         if not url:
-            clip = clipboard_text()
-            if _looks_like_url(clip):
-                url = clip
+            url = " ".join(links_in(clipboard_text()))
         self.query_one("#url", Input).value = url
         self.query_one("#preset-custom").display = False
         self._apply_kind(url)
@@ -445,6 +560,12 @@ class GrabApp(App):
             self.watch(select, "expanded", self._redraw_pictures, init=False)
         log = self.query_one("#log", RichLog)
         log.border_title = "output"
+        self.set_interval(1, self._show_status)
+        self.query_one("#post-omarchy").display = self._desktop is not None
+        if self._desktop:
+            self.set_interval(1, self._follow_desktop)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            asyncio.get_running_loop().add_signal_handler(number, self._closed_from_outside)
         self.log_line("Ready. Tab moves between fields, space toggles, Enter or ctrl+r runs. Job output appears here.")
 
     # ---- state -> argv --------------------------------------------------
@@ -459,8 +580,29 @@ class GrabApp(App):
     def _chk(self, wid: str) -> bool:
         return self.query_one(f"#{wid}", Toggle).value
 
+    def _post_theme(self) -> str:
+        return omarchy.NAME if self._chk("post-omarchy") else "dark" if self._chk("post-dark") else "light"
+
+    def _chk_post(self, wid: str) -> bool:
+        """A choice that is only there for posts on X, and for the GIF only if there is a video."""
+        return self._visible("post") and self.query_one(f"#{wid}").display and self._chk(wid)
+
     def _inp(self, wid: str) -> str:
         return self.query_one(f"#{wid}", Input).value.strip()
+
+    def _links(self) -> list[str]:
+        """What is in the address field: one link or path, or several links."""
+        text = self._inp("url")
+        links = links_in(text)
+        return links if len(links) > 1 else [text] if text else []
+
+    def _items(self) -> str:
+        """The videos picked from a playlist as an --items value, or ''."""
+        if not self._list:
+            return ""
+        picked, known = self.query_one("#videos", VideoList).selected, len(self._list.entries)
+        complete = known >= (self._list.total or known) and known < preview.LIST_LIMIT
+        return "all" if complete and len(picked) == known else items_text(picked)
 
     def _clip_text(self) -> str:
         """The two time fields as a --clip value, or '' when both are empty."""
@@ -480,6 +622,19 @@ class GrabApp(App):
         profile = self._sel("profile")
         if profile:
             argv += ["--profile", profile]
+        if self._chk_post("post-gif"):
+            argv.append("--post-gif")
+            if (seconds := self._inp("post-seconds")):
+                argv += ["--post-gif-seconds", seconds]
+        elif self._chk_post("post"):
+            argv.append("--post")
+        if self._chk_post("post"):
+            if self._chk("full-links"):
+                argv.append("--full-links")
+            if self._chk("post-media"):
+                argv.append("--post-media")
+            if self._post_theme() != (self._config.get("post_theme") or "light"):
+                argv += ["--post-theme", self._post_theme()]
         if self._visible("size"):
             preset = self._sel("preset")
             if preset == CUSTOM:
@@ -495,6 +650,10 @@ class GrabApp(App):
                 argv += ["-q", q]
             if self._chk("audio-only"):
                 argv.append("-a")
+            if self._chk("again"):
+                argv.append("--again")
+        if (items := self._items()):
+            argv += ["--items", items]
         if self._visible("clip"):
             if (clip := self._clip_text()):
                 argv.append(f"--clip={clip}")
@@ -524,12 +683,9 @@ class GrabApp(App):
                 argv += ["--language", lang]
         if (d := self._inp("dir")):
             argv += ["-d", d]
-        if (o := self._inp("output")):
+        if (o := self._inp("output")) and self.query_one("#output").display:
             argv += ["-o", o]
-        url = self._inp("url")
-        if url:
-            argv.append(url)
-        return argv
+        return argv + self._links()
 
     def command_line(self) -> str:
         return "grab " + " ".join(shlex.quote(a) for a in self.build_argv())
@@ -540,6 +696,13 @@ class GrabApp(App):
         parts: list[str] = []
         if (p := self._sel("profile")):
             parts.append(f"profile {p}")
+        if self._chk_post("post"):
+            parts.append({"dark": "dark ", omarchy.NAME: "Omarchy themed "}.get(self._post_theme(), "") + "picture of the post"
+                         + (" with full links" if self._chk("full-links") else ""))
+            if self._chk_post("post-gif"):
+                parts.append("GIF of the clip" if self._clip_text() else f"GIF of {self._inp('post-seconds') or 3} s")
+            if self._chk("post-media"):
+                parts.append("its video/photos")
         if self._visible("size"):
             preset = self._sel("preset")
             if preset == CUSTOM:
@@ -555,6 +718,10 @@ class GrabApp(App):
                 parts.append("max quality" if q == "max" else f"{q}p")
             if self._chk("audio-only"):
                 parts.append("audio only")
+            if self._chk("again"):
+                parts.append("download again")
+        if self._list:
+            parts.append(f"{len(self.query_one('#videos', VideoList).selected)} of {len(self._list.entries)} videos")
         if self._visible("clip"):
             try:
                 if (clip := self._clip()):
@@ -592,11 +759,29 @@ class GrabApp(App):
             select.set_class(not select.is_blank(), "-set")
 
     def _apply_kind(self, url: str) -> None:
-        kind = detect_from_url(url) if url else None
-        self.query_one("#kind", Static).update(kind or "auto")
+        links = links_in(url)
+        kinds = {detect_from_url(link) for link in links or [url]} if url else set()
+        kind = kinds.pop() if len(kinds) == 1 else None
+        self.query_one("#kind", Static).update(f"{len(links)} links" if len(links) > 1 else kind or "auto")
         wanted = _GROUPS_FOR.get(kind, _ALL_GROUPS) if kind else _ALL_GROUPS
+        # One clip time or file name does not fit several videos.
+        single = len(links) < 2 and not self._list
+        if not single:
+            wanted = wanted - {"clip"}
+        if not self._may_have_video:
+            wanted = wanted - {"clip", "gif", "speech"}
+        self.query_one("#output").display = single
         for group in _ALL_GROUPS:
             self.query_one(f"#g-{group}").display = group in wanted
+        self.query_one("#g-post").display = bool(url) and all(map(post_id, links or [url]))
+        self._show_post_options()
+
+    def _show_post_options(self) -> None:
+        for wid in ("#post-gif", "#post-seconds", "#post-seconds-label"):
+            self.query_one(wid).display = self._may_have_video
+        self.query_one("#g-post-look").display = (
+            self._visible("post") and (self._chk("post") or self._chk("post-preview")))
+        self.query_one("#post-media").display = self._chk("post")  # says nothing about the look
         self._stripe_rows()
 
     def _stripe_rows(self) -> None:
@@ -608,7 +793,7 @@ class GrabApp(App):
 
     @on(Input.Changed, "#url")
     def _url_changed(self, event: Input.Changed) -> None:
-        self._apply_kind(event.value.strip())
+        self._show_list(None)
         self._refresh_preview()
         self._show_details(None)
         url = event.value.strip()
@@ -655,12 +840,47 @@ class GrabApp(App):
             self.query_one("#summarize", Toggle).value = False
         self._refresh_preview()
 
+    @on(Toggle.Changed, "#post-gif")
+    def _post_gif_changed(self, event: Toggle.Changed) -> None:
+        if event.value:
+            self.query_one("#post", Toggle).value = True
+
+    @on(Toggle.Changed, "#post")
+    def _post_changed(self, event: Toggle.Changed) -> None:
+        if not event.value:
+            self.query_one("#post-gif", Toggle).value = False
+        self._show_post_options()
+
+    @on(Toggle.Changed, "#post-preview")
+    def _post_preview_changed(self, event: Toggle.Changed) -> None:
+        self._show_post_options()
+        if not self._visible("post"):
+            return
+        if event.value:
+            self._frames_dismissed = False
+            self._open_frames()
+            self._update_frames(settle=0)
+        elif self._frames_open and self._may_have_video:
+            self._update_frames(settle=0)  # the start and end of the video stay
+        elif self._frames_open:
+            self._close_frames()
+
+    @on(Toggle.Changed, "#full-links")
+    @on(Toggle.Changed, "#post-dark")
+    @on(Toggle.Changed, "#post-omarchy")
+    def _post_look_changed(self, event: Toggle.Changed) -> None:
+        other = {"post-dark": "#post-omarchy", "post-omarchy": "#post-dark"}.get(event.toggle.id or "")
+        if other and event.value:
+            self.query_one(other, Toggle).value = False  # one look at a time
+        if self.query_one("#frame-post").display:
+            self._show_card()
+
     @on(Input.Changed, "#clip-start")
     @on(Input.Changed, "#clip-end")
     def _clip_changed(self) -> None:
         # Typing a time is a clear sign that seeing it would help. Opening
         # earlier would contact the site for every URL on the clipboard.
-        if not self._frames_dismissed and self._proc is None and self._clip_text():
+        if not self._frames_dismissed and self._clip_text():
             self._open_frames()
         chosen = self._sel("chapter")
         if chosen and self._chapter_times(int(chosen)) != (self._inp("clip-start"), self._inp("clip-end")):
@@ -682,6 +902,10 @@ class GrabApp(App):
     @on(Select.Changed)
     @on(Toggle.Changed)
     def _any_changed(self) -> None:
+        self._refresh_preview()
+
+    @on(SelectionList.SelectedChanged, "#videos")
+    def _videos_changed(self) -> None:
         self._refresh_preview()
 
     @on(Input.Submitted, "#url")
@@ -706,8 +930,8 @@ class GrabApp(App):
             self.action_show_in_folder(str(self._saved))
 
     @on(Button.Pressed, "#quit")
-    def _quit_pressed(self) -> None:
-        self.exit()
+    async def _quit_pressed(self) -> None:
+        await self.action_quit()
 
     # ---- live preview -------------------------------------------------------
 
@@ -715,14 +939,44 @@ class GrabApp(App):
     def _frames_open(self) -> bool:
         return bool(self.query_one("#frames").display)
 
+    def _show_pane(self, wanted: str) -> None:
+        """The log, the pictures and the playlist take turns in the same place."""
+        for name in ("log", "frames", "videos"):
+            self.query_one(f"#{name}").display = name == wanted
+
     def _open_frames(self) -> None:
-        self.query_one("#frames").display = True
-        self.query_one("#log").display = False
+        self._show_pane("frames")
 
     def _close_frames(self) -> None:
         self.workers.cancel_group(self, "frames")
-        self.query_one("#frames").display = False
-        self.query_one("#log").display = True
+        self.workers.cancel_group(self, "card")
+        self._show_pane("log")
+
+    def _show_list(self, found: preview.Playlist | None) -> None:
+        """Offer the videos of a playlist, or put the form back to one video."""
+        videos = self.query_one("#videos", VideoList)
+        if found or self._list:
+            videos.clear_options()
+        if self._list and not found and videos.display:
+            self._show_pane("log")
+        self._list = found
+        self._apply_kind(self._inp("url"))
+        if not found:
+            return
+        width = len(str(len(found.entries)))
+        # Content, because a title may contain [brackets].
+        videos.add_options([
+            Selection(Content(f"{e.number:>{width}}  {clock(int(e.duration)) if e.duration else '':>7}  {e.title}"), e.number)
+            for e in found.entries])
+        videos.highlighted = 0
+        videos.border_title = "space picks, a picks all, then ctrl+r"
+        count = found.total or len(found.entries)
+        shown = f"the first {len(found.entries)} are listed" if count > len(found.entries) else ""
+        self._show_info("  \u00b7  ".join(filter(None, [found.title, f"{count} videos", shown])))
+        self._show_pane("videos")
+        if self.focused is self.query_one("#url"):
+            videos.focus()
+        self._refresh_preview()
 
     def _swap_pictures(self, playing: bool) -> None:
         self._playing = playing
@@ -732,7 +986,7 @@ class GrabApp(App):
 
     def _arrange(self, aspect: float) -> None:
         """Pictures side by side or stacked, whichever makes them larger."""
-        pane = self.query_one("#frames")
+        pane = self.query_one("#frame-pair")
         width, height = pane.size
         # In character widths; a character is about twice as tall as wide.
         beside = min(width / 2 - 2, (height - 2) * 2 * aspect)
@@ -742,7 +996,7 @@ class GrabApp(App):
     def _target(self) -> str:
         """What to preview, or '' if there is nothing sensible yet."""
         url = self._inp("url")
-        if not url or not self._visible("clip"):
+        if not url or not (self._visible("clip") or self._visible("post")):
             return ""
         return url if _looks_like_url(url) or Path(url).expanduser().is_file() else ""
 
@@ -787,7 +1041,51 @@ class GrabApp(App):
         self._show_info("  \u00b7  ".join(filter(None, [
             source.title, source.uploader, clock(int(length)) if length else "", source.date,
             f"up to {source.lines}p" if source.lines else "",
-            f"{len(chapters)} chapters" if chapters else ""])) if source else "")
+            source.extra, f"{len(chapters)} chapters" if chapters else ""])) if source else "")
+        links = self.query_one("#links", Static)
+        found = source.post.links if source and source.post else ()
+        links.update("\n".join(f"link: {link.full}" + (f"  ({link.warning})" if link.warning else "") for link in found))
+        links.display = bool(found)
+        # Of sound there may still be something to cut or transcribe.
+        self._may_have_video = not source or bool(source.location or source.duration)
+        self._apply_kind(self._inp("url"))
+        self._refresh_preview()
+        card, only = self.query_one("#frame-post", Card), bool(source and source.post and not source.location)
+        card.display = bool(source and source.post) and self._chk("post-preview")
+        card.set_class(only, "-alone")
+        self.query_one("#frame-pair").display = not only
+
+    def _follow_desktop(self) -> None:
+        """Redraw the post when the desktop gets another theme."""
+        now = omarchy.current()  # nothing for a moment while Omarchy swaps them
+        if now and now != self._desktop:
+            self._desktop = now
+            if any(t.value for t in self.query("#post-omarchy").results(Toggle)) and self.query_one("#frame-post").display:
+                self._show_card()
+
+    @work(exclusive=True, group="card")
+    async def _show_card(self) -> None:
+        """Show the post as it would be saved with the current choices."""
+        source = self._lookup[1].result() if self._lookup and self._lookup[1].done() \
+            and not self._lookup[1].cancelled() and not self._lookup[1].exception() else None
+        card = self.query_one("#frame-post", Card)
+        if not source or not source.post or not self._frames_open or not card.display:
+            return
+        theme = self._post_theme()
+        look = (self._desktop or "light" if theme == omarchy.NAME else theme, self._chk("full-links"))
+        await self._after_layout()
+        box = card.box
+        if box.cols < 1 or box.rows < 1 or card.shown == (source.post, look, box):
+            return
+        if not card._lines:
+            card.say("drawing the post...")
+        card.border_title, card.border_subtitle = "the post", "click: full size"
+        try:
+            card.file = await asyncio.to_thread(self._drawings.get, source.post, *look)
+            await card.show(await preview.still(preview.Source(str(card.file)), 0, box), box, (source.post, look, box))
+        except (BrowserError, preview.PreviewError, OSError) as e:
+            card.file = None
+            card.say(str(e))
 
     def _redraw_pictures(self) -> None:
         # Sixel rows are only drawn whole, so the part of a picture that was
@@ -798,6 +1096,19 @@ class GrabApp(App):
     async def on_unmount(self) -> None:
         self.workers.cancel_group(self, "frames")
         await preview.cleaned_up()
+        await asyncio.to_thread(self._drawings.remove)
+        proc = self._proc
+        self._signal_job(signal.SIGTERM)
+        for _ in range(50):  # time to remove its temporary files
+            if proc is None or proc.returncode is not None:
+                return
+            await asyncio.sleep(0.1)
+        self._signal_job(signal.SIGKILL)
+
+    def _closed_from_outside(self) -> None:
+        # The terminal window is gone, so there may not be a regular exit.
+        self._signal_job(signal.SIGTERM)
+        self.exit()
 
     async def _after_layout(self) -> None:
         """Wait until pictures that were just shown know their size."""
@@ -840,9 +1151,12 @@ class GrabApp(App):
                 say("looking up the video...")
             source = await self._source(target)
             self._show_details(source)
+            if source.post:
+                self._show_card()
             if not source.location:
-                say("sound only, so there is nothing to show")
+                say(source.without_picture)
                 return
+            await self._after_layout()
             self._arrange(source.aspect)
             await self._after_layout()
             clip = clip.within(source.duration)
@@ -858,6 +1172,9 @@ class GrabApp(App):
             if source.sharper and self.terminal.mode != graphics.BLOCKS:
                 await asyncio.sleep(0.3)  # not while the times are still being changed
                 await asyncio.gather(*(self._sharpen(p, source.sharper, at) for p, at in pictures))
+        except preview.IsList as e:
+            self._show_details(None)
+            self._show_list(e.playlist)
         except preview.PreviewError as e:
             self._show_details(None)
             say(str(e))
@@ -873,11 +1190,14 @@ class GrabApp(App):
         self._show_info("looking up the video...", problem=True)
         try:
             source = await self._source(self._target())
+        except preview.IsList as e:
+            self._show_list(e.playlist)
+            return False
         except preview.PreviewError as e:
             self._show_info(f"no preview: {e}", problem=True)
             return False
         self._show_details(source)
-        if not source.location or self._frames_dismissed or self._proc is not None:
+        if not (source.location or source.post and self._chk("post-preview")) or self._frames_dismissed:
             return False
         self._open_frames()
         return True
@@ -919,7 +1239,7 @@ class GrabApp(App):
             source = await self._source(self._target())
             self._show_details(source)
             if not source.location:
-                raise preview.PreviewError("sound only, so there is nothing to show")
+                raise preview.PreviewError(source.without_picture)
             clip = clip.within(source.duration)
             until = f" / {clock(clip.end)}" if clip.end is not None else ""
             box = picture.box.for_playing()
@@ -938,6 +1258,13 @@ class GrabApp(App):
             self._update_frames()
 
     def action_toggle_frames(self) -> None:
+        if self._list:
+            self._show_pane("log" if self.query_one("#videos").display else "videos")
+            return
+        if self._visible("post") and not self._may_have_video:
+            # The post itself is all there is to see here.
+            self.query_one("#post-preview", Toggle).value = not self._frames_open
+            return
         self._frames_dismissed = self._frames_open
         if self._frames_open:
             self._close_frames()
@@ -953,6 +1280,9 @@ class GrabApp(App):
             return
         if not self._target():
             self.notify("paste a video link or a file path first", severity="error")
+            return
+        if not self._may_have_video:
+            self.notify("there is no video in this post")
             return
         try:
             self._clip()
@@ -1004,6 +1334,10 @@ class GrabApp(App):
         log.scroll_end(animate=False)
 
     def action_toggle_log(self) -> None:
+        if self.query_one("#videos").display:
+            self._show_pane("log")
+            self._set_log_expanded(True)
+            return
         if self._frames_open:
             self._frames_dismissed = True
             self._close_frames()
@@ -1018,10 +1352,8 @@ class GrabApp(App):
         self.notify("command copied" if ok else "copied via terminal (OSC 52)", timeout=2)
 
     def action_run(self) -> None:
-        if self._proc is not None:
-            self.notify("a job is already running (ctrl+x cancels)", severity="warning")
-            return
-        if not self._inp("url"):
+        links = self._links()
+        if not links:
             self.notify("paste a URL first", severity="error")
             self.query_one("#url").focus()
             return
@@ -1031,7 +1363,40 @@ class GrabApp(App):
             self.notify(str(e), severity="error", markup=False)
             self.query_one("#clip-start").focus()
             return
-        self._execute(self.build_argv())
+        if self._list and not self._items():
+            self.notify("pick the videos first (space picks one, a picks all)", severity="error")
+            self._show_pane("videos")
+            self.query_one("#videos").focus()
+            return
+        flags = self.build_argv()[:-len(links)]
+        for link in links:
+            self._job_count += 1
+            self._queue.append(Job([*flags, link], self._label_for(link), self._job_count))
+        if self._job is None:
+            self._close_frames()
+            self._set_log_expanded(True)
+            self.query_one("#log").scroll_visible()
+            self._work_through_queue()
+        else:
+            self._show_queue()
+            self.notify(f"added to the queue ({len(self._queue)} waiting)")
+
+    def _label_for(self, link: str) -> str:
+        """The title behind a link if it has been looked up, else the link itself."""
+        if self._list:
+            return f"{self._list.title} ({self._items()})"
+        if self._lookup and self._lookup[0] == link and (task := self._lookup[1]).done() \
+                and not task.cancelled() and not task.exception() and task.result().title:
+            return task.result().title
+        return link.split("://")[-1].removeprefix("www.")
+
+    def _signal_job(self, number: int) -> None:
+        """Signal the running job and every program it started."""
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                os.killpg(self._proc.pid, number)
+            except ProcessLookupError:
+                pass
 
     def action_cancel(self) -> None:
         if self._proc is None:
@@ -1040,42 +1405,113 @@ class GrabApp(App):
             else:
                 self.notify("nothing is running")
             return
-        self._proc.terminate()
-        self.log_line("[cancelled]")
+        if self._cancelled:
+            return
+        self._cancelled = True
+        self._step = "stopping..."
+        self._show_status()
+        self._signal_job(signal.SIGTERM)
+        proc = self._proc
+        # It cleans up after itself, but must not be able to hang.
+        self.set_timer(20, lambda: self._proc is proc and self._signal_job(signal.SIGKILL))
 
-    @work(exclusive=True)
+    async def action_quit(self) -> None:
+        if self._job is not None and not self._quit_asked:
+            self._quit_asked = True
+            self.set_timer(5, lambda: setattr(self, "_quit_asked", False))
+            self.notify("a job is still running. Quit again to stop it and leave", severity="warning")
+            return
+        self.exit()
+
+    def action_unqueue(self, number: int) -> None:
+        self._queue = [job for job in self._queue if job.number != number]
+        self._show_queue()
+
+    def action_clear_queue(self) -> None:
+        self._queue.clear()
+        self._show_queue()
+
+    def _show_queue(self) -> None:
+        def button(label: str, action: str, *args) -> tuple[str, Style]:
+            return f"[{label}]", Style(underline=True, meta={"@click": (f"app.{action}", args)})
+        text = Text(no_wrap=True, overflow="ellipsis")
+        for i, job in enumerate(self._queue):
+            text.append("\n" if i else "")
+            text.append(*button("remove", "unqueue", job.number))
+            text.append(f"  next: {job.label}" if i == 0 else f"        {job.label}")
+        if len(self._queue) > 1:
+            text.append("\n")
+            text.append(*button("remove all", "clear_queue"))
+        queue = self.query_one("#queue", Static)
+        queue.update(text)
+        queue.display = bool(self._queue)
+        run = self.query_one("#run", Button)
+        run.label = "\u25b6 Add to queue  ctrl+r" if self._job else "\u25b6 Run  ctrl+r"
+        run.refresh(layout=True)  # a new label alone does not change the width
+
+    def _show_status(self) -> None:
+        status = next(iter(self.query("#status").results(Static)), None)
+        if status is None:
+            return  # the timer can go off once more while the UI is closing
+        status.display = self._job is not None
+        if self._job:
+            running = clock(int(time.monotonic() - self._job_started))
+            name = textwrap.shorten(self._job.label, 60, placeholder="...") or self._job.label[:60]
+            status.update("   ".join(filter(None, [f"\u25b6 {name}", running, self._step])))
+
+    @work(group="jobs")
+    async def _work_through_queue(self) -> None:
+        try:
+            while self._queue:
+                self._job = self._queue.pop(0)
+                self._job_started, self._step, self._cancelled = time.monotonic(), "", False
+                self._show_queue()
+                self._show_status()
+                await self._execute(self._job.argv)
+        finally:
+            self._job = None
+            if self.is_running:
+                self._show_queue()
+                self._show_status()
+
     async def _execute(self, argv: list[str]) -> None:
-        run_btn = self.query_one("#run", Button)
-        run_btn.disabled = True
-        self._close_frames()
-        self._set_log_expanded(True)
-        self.query_one("#log").scroll_visible()
         self.log_line("")
         self.log_line("$ " + "grab " + " ".join(shlex.quote(a) for a in argv))
-        env = dict(os.environ, NO_COLOR="1", GRAB_LINKS="1", PYTHONUNBUFFERED="1")
+        env = dict(os.environ, NO_COLOR="1", GRAB_LINKS="1", GRAB_PROGRESS="1", PYTHONUNBUFFERED="1")
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "grab.cli", *argv,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env,
+                # Its regular output is a description of the result for scripts.
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                env=env, limit=2 ** 20,
+                process_group=0,  # so that cancelling reaches the programs it starts
             )
-            assert self._proc.stdout is not None
+            assert self._proc.stderr is not None
             while True:
-                line = await self._proc.stdout.readline()
+                line = await self._proc.stderr.readline()
                 if not line:
                     break
-                # The CLI redraws progress with carriage returns; keep the last state.
                 text = line.decode(errors="replace").rstrip("\n").split("\r")[-1]
-                if text.strip():
+                if text.startswith(MARK):
+                    if not self._cancelled:
+                        self._step = text[1:]
+                        self._show_status()
+                elif text.strip():
                     self._log_output(text)
             rc = await self._proc.wait()
-            self.log_line(f"[done, exit {rc}]" if rc else "[done]")
-            self.notify("finished" if rc == 0 else f"failed (exit {rc})",
-                        severity="information" if rc == 0 else "error")
+            if self._cancelled:
+                self.log_line("[cancelled]")
+                self.notify("cancelled" + (", going on with the next one" if self._queue else ""))
+            else:
+                self.log_line(f"[done, exit {rc}]" if rc else "[done]")
+                self.notify("finished" if rc == 0 else f"failed (exit {rc})",
+                            severity="information" if rc == 0 else "error")
         except Exception as e:  # noqa: BLE001 - surface anything in the log pane
+            self._signal_job(signal.SIGTERM)
             self.log_line(f"[error] {e}")
         finally:
-            self._proc = None
-            run_btn.disabled = False
+            if self.is_running:
+                self._proc = None
 
 
 def main() -> None:

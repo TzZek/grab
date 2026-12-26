@@ -1,3 +1,4 @@
+import signal
 import asyncio
 import base64
 import json
@@ -6,7 +7,7 @@ import subprocess
 import time
 import unittest
 import zlib
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from helpers import ServerCase, TempDirCase, ffmpeg
 from rich.cells import cell_len
@@ -345,7 +346,7 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
         video = self.dir / "v.mp4"
         red_then_blue(video)
         for mode, sign in (("sixel", "\033P0;1q"), ("kitty", "\U0010eeee")):
-            app = GrabApp(url=str(video), terminal=graphics.Terminal(mode, (7, 17)))
+            app = GrabApp(url=str(video), config=MANUAL, terminal=graphics.Terminal(mode, (7, 17)))
             async with app.run_test(size=(130, 45)) as pilot:
                 first, last = app.query_one("#frame-start"), app.query_one("#frame-end")
                 await pilot.press("ctrl+t")
@@ -433,12 +434,12 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
                                     ((130, 73), "180x320", "horizontal")):
             video = self.dir / f"{shape}.mp4"
             ffmpeg("-f", "lavfi", "-i", f"testsrc=s={shape}:d=1", "-pix_fmt", "yuv420p", video)
-            app = GrabApp(url=str(video))
+            app = GrabApp(url=str(video), config=MANUAL)  # or ctrl+t may close what just opened by itself
             async with app.run_test(size=size) as pilot:
                 last = app.query_one("#frame-end")
                 await pilot.press("ctrl+t")
                 await self._until(pilot, lambda: last._lines)
-                self.assertEqual(app.query_one("#frames").styles.layout.name, layout, (size, shape))
+                self.assertEqual(app.query_one("#frame-pair").styles.layout.name, layout, (size, shape))
                 self.assertEqual(len(last._lines), last.size.height)
 
     async def test_nothing_is_looked_up_before_it_is_asked_for(self):
@@ -474,6 +475,6 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
     async def test_cancel_key_works_from_a_text_field(self):
         app = GrabApp(url="https://youtube.com/watch?v=a", config=MANUAL)
         async with app.run_test(size=(130, 45)) as pilot:
-            with patch.object(app, "_proc") as proc:
+            with patch.object(app, "_proc", MagicMock(pid=1234, returncode=None)), patch("grab.tui.os.killpg") as kill:
                 await pilot.press("ctrl+x")
-            proc.terminate.assert_called_once()
+            kill.assert_called_once_with(1234, signal.SIGTERM)

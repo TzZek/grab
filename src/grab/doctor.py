@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from grab import config as grab_config
@@ -38,6 +40,49 @@ def _http_up(url: str, timeout: float = 4.0) -> bool:
         return False
 
 
+def _youtube_login(cfg: dict) -> tuple[str, str, str]:
+    """Look a public video up with the saved login and see if YouTube takes it."""
+    import subprocess
+
+    from grab.download import cookies_for, expired_cookies
+    from grab.util import ytdlp_cmd
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    browser = cfg.get("cookies_from_browser") or ""
+    try:
+        with cookies_for(url, browser) as cookies:
+            result = subprocess.run([*ytdlp_cmd(), "--simulate", "--no-playlist", *cookies, url],
+                                    capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return WARN, "youtube login", "could not be checked: YouTube did not answer in time"
+    if expired_cookies(result.stderr):
+        return WARN, "youtube login", ("expired; public videos still work. "
+                                       f"Log in to YouTube in {browser or 'your browser'}, "
+                                       f"then run: grab cobalt cookies {browser or '<browser>'}")
+    if result.returncode:
+        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+        return WARN, "youtube login", f"could not be checked: {reason}"
+    return OK, "youtube login", "accepted"
+
+
+def _cobalt(cfg: dict) -> tuple[str, str, str]:
+    """cobalt is started when a download needs it, so what counts is whether it could be."""
+    api = cfg.get("cobalt_api") or os.environ.get("GRAB_COBALT_API")
+    if api:
+        return (OK, "cobalt", api) if _http_up(api) else (WARN, "cobalt", f"not reachable at {api}")
+    without = "Instagram, X and TikTok downloads only go through yt-dlp"
+    if not shutil.which("docker"):
+        return WARN, "cobalt", f"needs Docker, which is not installed; {without}"
+    try:
+        result = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
+                                capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return WARN, "cobalt", f"Docker does not answer; {without}"
+    if result.returncode:
+        reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+        return WARN, "cobalt", f"Docker cannot be used ({reason}); {without}"
+    return OK, "cobalt", "starts in Docker when a download needs it"
+
+
 def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     """Return (status, name, detail) rows."""
     rows: list[tuple[str, str, str]] = []
@@ -61,15 +106,26 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
         f"{runtime} (YouTube challenge solver)" if runtime
         else "none of deno/node/bun on PATH; YouTube formats may be missing")
 
+    from grab.archive import find_chromium
+    browser = find_chromium()
+    add(OK if browser else WARN, "browser",
+        browser or "no Chromium, Chrome or Brave; needed for pictures of X posts and PDF snapshots")
+
     out = Path(str(cfg.get("output_dir", ""))).expanduser()
     add(OK if out.is_dir() else WARN, "output_dir", f"{out}" + ("" if out.is_dir() else " (will be created on first use)"))
 
-    from grab.cobalt import COOKIES_PATH
+    add(*_cobalt(cfg))
+
+    from grab.cobalt import COOKIES_PATH, has_login
     if COOKIES_PATH.exists():
         import json
         try:
-            services = ", ".join(json.loads(COOKIES_PATH.read_text()).keys())
-            add(OK, "cookies.json", services or "empty")
+            saved = json.loads(COOKIES_PATH.read_text())
+            services = ", ".join(s for s in saved if has_login(s, saved[s]))
+            age = int((time.time() - COOKIES_PATH.stat().st_mtime) / 86400)
+            add(OK, "cookies.json", f"logins for {services or 'no site'} (saved {age} days ago)")
+            if "youtube" in services:
+                add(*_youtube_login(cfg))
         except ValueError:
             add(WARN, "cookies.json", "present but not valid JSON")
     else:
@@ -110,9 +166,17 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     # --- tagging ---
     if str(cfg.get("auto_tags", "true")).lower() == "true" and cfg.get("tags_backend") == "decision":
         base = cfg.get("tags_api_base", "")
-        up = _http_up(base) if base else False
-        add(OK if up else WARN, "decision tagger",
-            base if up else f"not reachable at {base or '(unset)'}; tags will be skipped (see contrib/kev.service)")
+        model = cfg.get("tags_model", "")
+        pulled = _http_json(f"{base.rstrip('/')}/api/tags") if base else None  # only Ollama has this
+        if isinstance(pulled, dict):
+            names = [m.get("name", "") for m in pulled.get("models", [])]
+            has = model in names or f"{model}:latest" in names
+            add(OK if has else WARN, "decision tagger",
+                model if has else f"{model} not pulled, so the summary model picks the tags; run: ollama pull {model}")
+        else:
+            up = _http_up(base) if base else False
+            add(OK if up else WARN, "decision tagger",
+                base if up else f"not reachable at {base or '(unset)'}; the summary model picks the tags")
 
     # --- vault ---
     vault = cfg.get("obsidian_vault", "")

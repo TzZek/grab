@@ -57,6 +57,11 @@ _COOKIE_DOMAINS = {
     "kick": [".kick.com"],
 }
 
+# The cookie that is only there when somebody is logged in. Browsers have
+# plenty of others for a site that was merely visited.
+_LOGIN_COOKIES = {"twitter": "auth_token", "instagram": "sessionid", "reddit": "reddit_session",
+                  "youtube": "LOGIN_INFO", "twitch": "auth-token"}
+
 _auto_started = False
 
 
@@ -326,18 +331,40 @@ def _write_private(path: Path, text: str) -> None:
     path.write_text(text)
 
 
-def sync_cookies(browser: str) -> bool:
-    """Extract browser cookies and write to cookies.json for cobalt."""
-    cookies = extract_cookies(browser)
-    if not cookies:
-        log(f"no platform cookies found in {browser}")
-        return False
+def has_login(service: str, entries: list[str]) -> bool:
+    """Whether cookies.json entries hold a login, not just a visitor's cookies."""
+    wanted = _LOGIN_COOKIES.get(service)
+    names = {pair.split("=", 1)[0].strip() for entry in entries for pair in entry.split(";")}
+    return wanted is None or wanted in names
 
+
+def sync_cookies(browser: str) -> bool:
+    """Copy the logins from a browser to cookies.json. Returns False if there were none.
+
+    A saved login is only ever replaced by another login: this also runs
+    whenever the container starts, and the browser may have been logged out.
+    """
+    cookies = extract_cookies(browser)
+    found = [service for service, entries in cookies.items() if has_login(service, entries)]
+
+    try:
+        saved = json.loads(COOKIES_PATH.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    saved = saved if isinstance(saved, dict) else {}
+    kept = [service for service in saved if service not in found]
+    merged = {**cookies, **saved, **{service: cookies[service] for service in found}}
+    if merged == saved:
+        log(f"{browser} is not logged in to any supported site, so nothing was changed. "
+            "Log in there first, then try again")
+        return False
     COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _write_private(COOKIES_PATH, json.dumps(cookies, indent=2))
-    services = ", ".join(cookies.keys())
-    log(f"synced cookies for: {services}")
-    return True
+    _write_private(COOKIES_PATH, json.dumps(merged, indent=2))
+    if found:
+        log(f"copied your login for: {', '.join(found)}")
+    if kept:
+        log(f"not logged in with {browser}, kept what was saved for: {', '.join(kept)}")
+    return bool(found)
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +518,7 @@ def main() -> None:
         if sync_cookies(browser):
             print(f"cookies saved to {COOKIES_PATH}")
         else:
-            print("no cookies found")
+            print("no logins copied")
             sys.exit(1)
     else:
         print(usage)

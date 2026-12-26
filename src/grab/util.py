@@ -7,6 +7,7 @@ temp_dir.
 
 from __future__ import annotations
 
+import html
 import re
 import shutil
 import tempfile
@@ -17,7 +18,13 @@ from pathlib import Path
 
 def sanitize_filename(name: str, max_len: int = 80, fallback: str = "untitled") -> str:
     """Remove filesystem-unsafe characters and truncate."""
-    return re.sub(r'[\\/*?:"<>|]', "", name)[:max_len].strip() or fallback
+    return fit_bytes(re.sub(r'[\\/*?:"<>|]', "", name)[:max_len], 200).strip() or fallback
+
+
+def fit_bytes(text: str, limit: int) -> str:
+    """Cut text to a number of bytes. File names may have 255, and a character
+    outside the Latin alphabet takes two to four."""
+    return text.encode()[:limit].decode(errors="ignore")
 
 
 def header_filename(header: str) -> str | None:
@@ -70,15 +77,35 @@ def human_size(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+_CUE_TIME = r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})"
+_CUE_RE = re.compile(rf"\s*{_CUE_TIME}\s*-->\s*{_CUE_TIME}")
+_CUE_MARKUP_RE = re.compile(r"</?[a-zA-Z0-9][^>]*>|\{\\[^}]*\}")
+
+
+def parse_subtitles(text: str) -> list[dict]:
+    """The cues of an SRT or WebVTT file as {"start", "end", "text"}."""
+    cues: list[dict] = []
+    lines: list[str] | None = None  # of the cue being read, None between cues
+    for line in text.lstrip("\ufeff").splitlines():
+        if (m := _CUE_RE.match(line)):
+            if lines and lines[-1].isdigit():
+                lines.pop()  # the number of this cue, with no blank line before it
+            h, m1, s, ms, h2, m2, s2, ms2 = (int(g or 0) for g in m.groups())
+            lines = []
+            cues.append({"start": h * 3600 + m1 * 60 + s + ms / 1000,
+                         "end": h2 * 3600 + m2 * 60 + s2 + ms2 / 1000, "text": lines})
+        elif not line.strip():
+            lines = None
+        elif lines is not None:
+            lines.append(html.unescape(_CUE_MARKUP_RE.sub("", line)).strip())
+    for cue in cues:
+        cue["text"] = " ".join(filter(None, cue["text"]))
+    return [cue for cue in cues if cue["text"]]
+
+
 def parse_srt(srt_text: str) -> str:
-    """Strip SRT timestamps and sequence numbers, return plain text."""
-    lines = []
-    for line in srt_text.splitlines():
-        line = line.strip()
-        if not line or line.isdigit() or re.match(r"\d{2}:\d{2}:\d{2}", line):
-            continue
-        lines.append(line)
-    return " ".join(lines)
+    """The words of a subtitle file, without times, numbers and markup."""
+    return " ".join(cue["text"] for cue in parse_subtitles(srt_text))
 
 
 def add_folder_paths(data: dict, *path_keys: str) -> dict:
@@ -128,6 +155,25 @@ def ytdlp_cmd() -> list[str]:
     if any(shutil.which(rt) for rt in ("deno", "node", "bun")):
         base += ["--remote-components", "ejs:github"]
     return base
+
+
+@contextmanager
+def partial(target: Path) -> Iterator[Path]:
+    """A path to write to that becomes target only once everything went well.
+
+    Without it, a cancelled job leaves half a file that looks finished.
+    """
+    part = target.with_name(f".{fit_bytes(target.stem, 200)}.part{target.suffix}")
+    try:
+        yield part
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def copy_file(source: Path, target: Path) -> None:
+    with partial(target) as part:
+        shutil.copy2(source, part)
 
 
 @contextmanager

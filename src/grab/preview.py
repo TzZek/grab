@@ -16,6 +16,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from grab.graphics import BLOCKS, SIXEL, Box
+from grab.playlist import Playlist, from_info, linked_entries
+from grab.post import Media, Post, PostError, fetch, post_id
 
 FPS = 12
 # Seeking to the very end of a file yields nothing, and the clip stops just
@@ -48,6 +50,9 @@ class Source:
     lines: int = 0  # the best quality on offer, as in 1080p
     chapters: tuple[Chapter, ...] = ()
     aspect: float = 16 / 9
+    post: Post | None = None  # what the link leads to, if it is to a post on X
+    extra: str = ""  # anything else worth knowing
+    without_picture: str = "sound only, so there is nothing to show"  # said if location is empty
     fallback: Source | None = None  # to use when this one turns out not to work
     sharper: Source | None = None  # the same video in more detail, but slower to seek in
     valid_from: float = 0  # YouTube refuses some links for the first few seconds
@@ -122,6 +127,18 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
         await _finish(proc.communicate())
 
 
+class IsList(PreviewError):
+    """The link is to a playlist, channel or album."""
+
+    def __init__(self, found: Playlist) -> None:
+        super().__init__("this link holds several videos")
+        self.playlist = found
+
+
+# Enough to choose from in a menu; long channels have thousands.
+LIST_LIMIT = 300
+
+
 async def find_source(target: str, cookies_from_browser: str = "") -> Source:
     """Turn a file path or URL into something ffmpeg can read frames from."""
     path = Path(target).expanduser()
@@ -129,18 +146,24 @@ async def find_source(target: str, cookies_from_browser: str = "") -> Source:
         if not path.is_file():
             raise PreviewError("no such file")
         return await asyncio.to_thread(_local_source, path)
+    if post_id(target):
+        # Not through yt-dlp's own lookup: for a post without a video that
+        # visits the address of the first link in it.
+        try:
+            return _post_source(await asyncio.to_thread(fetch, target, cookies_from_browser))
+        except PostError as e:
+            raise PreviewError(str(e)) from None
 
-    from grab.download import _ytdlp_cookie_args, _ytdlp_impersonate_args, is_live_channel_url
+    from grab.download import _ytdlp_cookie_args, impersonate_args, is_live_channel_url
     from grab.util import ytdlp_cmd
     if is_live_channel_url(target):
         raise PreviewError("this is a live channel, not a video")
     cookie_args, cookies_file = _ytdlp_cookie_args(target, cookies_from_browser)
     try:
         # A small H.264 stream, because it is by far the quickest to seek in.
-        # Two playlist items are enough to see that it is not a single video.
         code, out, err = await _run(
-            [*ytdlp_cmd(), "-J", "--no-playlist", "--playlist-items", "1:2", "-f", "bv*/b/ba", "-S", "res:360,vcodec:h264",
-             *_ytdlp_impersonate_args(target), *cookie_args, "--", target], _LOOKUP_TIMEOUT)
+            [*ytdlp_cmd(), "-J", "--no-playlist", "--flat-playlist", "--playlist-items", f"1:{LIST_LIMIT}", "-f", "bv*/b/ba", "-S", "res:360,vcodec:h264",
+             *impersonate_args(target), *cookie_args, "--", target], _LOOKUP_TIMEOUT)
     finally:
         if cookies_file:
             try:
@@ -155,6 +178,8 @@ async def find_source(target: str, cookies_from_browser: str = "") -> Source:
         reason = next((ln for ln in reversed(err.splitlines()) if ln.startswith("ERROR")), "")
         raise PreviewError(reason.removeprefix("ERROR:").strip() or "could not read this link")
     if "entries" in info:
+        if linked_entries(info):
+            raise IsList(from_info(info))
         entries = [e for e in info["entries"] or [] if e]
         if len(entries) != 1:
             raise PreviewError("this link holds several videos")
@@ -174,6 +199,24 @@ async def find_source(target: str, cookies_from_browser: str = "") -> Source:
         chapters=_chapters(info.get("chapters"), duration),
         aspect=_aspect(info.get("width"), info.get("height")),
         sharper=sharper)
+
+
+def _post_source(post: Post) -> Source:
+    photos = sum(m.kind == "photo" for m in post.media)
+    count = len(post.videos)
+    known = {
+        "title": _one_line("".join(p.text for p in post.parts)), "uploader": f"{post.name} (@{post.handle})",
+        "date": f"{post.time.astimezone():%Y-%m-%d}" if post.time else "", "post": post,
+        "extra": ", ".join(filter(None, [f"{count} videos" if count > 1 else "",
+                                         f"{photos} photo{'s' if photos > 1 else ''}" if photos else ""])),
+        "without_picture": "this post has no video to show",
+    }
+    if not post.videos:
+        return Source("", **known)
+    video: Media = post.videos[0]
+    quick, sharp = video.file_for(360), video.file_for(720)
+    return Source(quick, duration=video.duration, lines=min(video.width, video.height), aspect=video.aspect,
+                  sharper=Source(sharp) if sharp != quick else None, **known)
 
 
 def _one_line(text: object) -> str:

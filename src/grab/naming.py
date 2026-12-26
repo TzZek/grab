@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
+
+from grab.util import fit_bytes
 
 SOURCE_PATTERNS = {
     "youtube": (r"(youtube\.com|youtu\.be)", "yt"),
@@ -138,18 +141,26 @@ def extract_username(url: str) -> str:
 
 def slugify(text: str, max_length: int = 60) -> str:
     """Convert text to a clean filename-safe slug."""
-    text = text.lower()
-    # Remove emojis and special unicode
-    text = text.encode("ascii", "ignore").decode("ascii")
-    # Replace non-alphanumeric with hyphens
-    text = re.sub(r"[^a-z0-9]+", "-", text)
-    # Collapse multiple hyphens
-    text = re.sub(r"-+", "-", text)
-    # Strip leading/trailing hyphens
-    text = text.strip("-")
+    # Letters of any script stay. Accents go from Latin letters only: in other
+    # scripts the marks are part of the spelling.
+    kept, base = [], ""
+    for char in unicodedata.normalize("NFD", unicodedata.normalize("NFKC", text).lower()):
+        if unicodedata.category(char).startswith("M"):
+            if base and not base.isascii():
+                kept.append(char)
+        elif char.isalnum():
+            base = char
+            kept.append(char)
+        else:
+            base = ""
+            kept.append("-")
+    text = unicodedata.normalize("NFC", "".join(kept))
+    text = re.sub(r"-+", "-", text).strip("-")
     # Truncate
     if len(text) > max_length:
         text = text[:max_length].rstrip("-")
+    # Two of these, a date, and an ending have to fit in a file name.
+    text = fit_bytes(text, 90).rstrip("-")
     return text or "untitled"
 
 

@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from grab import link, links_enabled, log
+from grab.clip import clock, moment_url
 from grab.util import format_duration, sanitize_filename
 
 
@@ -197,6 +198,36 @@ def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path,
         log(f"replaced earlier note for this source: {path.name}")
 
 
+def timed_paragraphs(segments: list[dict], meta: dict) -> str:
+    """A transcript in paragraphs of about half a minute, each starting with
+    its time, which links to that moment where the site can do that."""
+    clip = meta.get("clip") or {}
+    url = clip.get("source") or meta.get("webpage_url") or meta.get("original_url") or meta.get("source") or ""
+    offset = clip.get("start") or 0  # times in a clip start at zero
+    paragraphs: list[tuple[float, list[str]]] = []
+    ended = 0.0
+    for segment in segments:
+        text = segment["text"].strip()
+        if not text:
+            continue
+        start = segment["start"]
+        if paragraphs:
+            length, said = start - paragraphs[-1][0], paragraphs[-1][1]
+            finished = said[-1].endswith((".", "?", "!", "\u3002", "\uff1f", "\uff01"))
+            if length >= 60 or (length >= 30 and finished) or (length >= 10 and start - ended > 3):
+                paragraphs.append((start, []))
+        else:
+            paragraphs.append((start, []))
+        paragraphs[-1][1].append(text)
+        ended = segment["end"]
+    out = []
+    for start, said in paragraphs:
+        time = clock(int(start + offset))
+        link_to = moment_url(url, start + offset)
+        out.append((f"[{time}]({link_to})" if link_to else f"**{time}**") + " " + " ".join(said))
+    return "\n\n".join(out)
+
+
 def write_transcript(
     transcript: str,
     vault_path: Path,
@@ -206,8 +237,11 @@ def write_transcript(
     prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
     title_max: int = DEFAULT_TITLE_MAX,
     taken: Path | None = None,
+    segments: list[dict] | None = None,
 ) -> Path:
     """Write the full transcript as a vault note. Returns the note path.
+
+    segments: timed pieces of the transcript, to start each paragraph with its time.
 
     taken: a path reserved for the summary note, not to be used here.
     """
@@ -223,6 +257,8 @@ def write_transcript(
     fm.append("---")
     frontmatter = "\n".join(fm)
 
+    if segments:
+        transcript = timed_paragraphs(segments, meta)
     content = f"{frontmatter}\n\n# Transcript: {title}\n\n{transcript}\n"
 
     dest_dir = vault_path / folder
@@ -245,6 +281,7 @@ def write_note(
     transcript_prefix: str = DEFAULT_TRANSCRIPT_PREFIX,
     title_max: int = DEFAULT_TITLE_MAX,
     transcript_folder: str = "",
+    segments: list[dict] | None = None,
 ) -> Path:
     """Write a summary as an Obsidian note with YAML frontmatter.
 
@@ -257,6 +294,7 @@ def write_note(
     transcript_folder: vault folder for the transcript note; defaults to the
         summary's folder. Wikilinks resolve by name, so the backlink works
         from any folder.
+    segments: timed pieces of the transcript, for times in the transcript note.
     """
     meta, title = _resolve_meta(media_path, meta)
     author = meta.get("channel") or meta.get("uploader") or meta.get("author") or ""
@@ -326,7 +364,7 @@ def write_note(
         t_path = write_transcript(transcript, vault_path, transcript_folder or folder,
                                   media_path, meta,
                                   prefix=transcript_prefix, title_max=title_max,
-                                  taken=note_path)
+                                  taken=note_path, segments=segments)
         transcript_link = f"\n**Full transcript:** [[{t_path.stem}]]\n"
 
     # Build info callout

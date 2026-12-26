@@ -8,7 +8,10 @@ Run directly: python -m grab.config show
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -40,6 +43,9 @@ DEFAULTS = {
     "retitle_videos": "false",
     # Where transcript notes go; empty = same folder as the summary note.
     "obsidian_transcript_folder": "",
+    # Start each paragraph of a transcript note with its time, linked to that
+    # moment in the video where the site supports it.
+    "transcript_timestamps": "true",
     # Vault note filenames: "<prefix> <title cut to note_title_max chars>".
     "note_summary_prefix": "SUM",
     "note_transcript_prefix": "TRAN",
@@ -48,12 +54,16 @@ DEFAULTS = {
     "auto_tags_taxonomy": "",
     "summarize_num_ctx": "32768",
     "tags_backend": "llm",
-    "tags_api_base": "http://localhost:8009",
-    "tags_model": "kev-latest",
+    "tags_api_base": "http://localhost:11434",
+    "tags_model": "kev:9b-q8_0",
     "tags_api_key": "",
     "tags_threshold": "0.5",
     "archive_articles": "false",
     "pdf_articles": "false",
+    # Look of the pictures of X posts: light, dark or omarchy (the current theme).
+    "post_theme": "light",
+    # Start the UI with the preview of X posts switched on.
+    "post_preview": "false",
     "organize_by_type": "true",
     # Look up a video link as soon as it is in the UI. "false" waits until a
     # clip time is entered or the preview is opened.
@@ -126,23 +136,46 @@ def load_profiles() -> dict:
     return profiles if isinstance(profiles, dict) else {}
 
 
-def save(config: dict) -> None:
-    """Write config dict to TOML, preserving any existing [profiles] tables."""
+def _dump(values: dict, table: str = "") -> str:
+    """Render a whole config file."""
+    lines = [f"[{table}]"] if table else []
+    lines += [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in values.items() if not isinstance(v, dict)]
+    text = "\n".join(lines) + "\n"
+    for name, inner in values.items():
+        if isinstance(inner, dict):
+            text += "\n" + _dump(inner, f"{table}.{_toml_key(name)}" if table else _toml_key(name))
+    return text
+
+
+def _with_value(text: str, key: str, value: str) -> str:
+    """The config file's text with one setting changed and the rest untouched."""
+    lines = text.splitlines()
+    end = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+    setting = f"{key} = {_toml_value(value)}"
+    for i, line in enumerate(lines[:end]):
+        if re.match(rf"\s*{re.escape(key)}\s*=", line):
+            comment = re.match(r"""[^=]*=\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^"'#\s]+)(\s*#.*)$""", line)
+            lines[i] = setting + (comment[1] if comment else "")
+            break
+    else:
+        while end and not lines[end - 1].strip():
+            end -= 1
+        lines.insert(end, setting)
+    return "\n".join(lines) + "\n"
+
+
+def _write(text: str) -> None:
+    """Replace the config file in one step, readable only by the user: it can hold API keys."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    lines = []
-    for key, value in config.items():
-        if isinstance(value, dict):
-            continue  # nested tables are emitted at the bottom
-        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
-    # Preserve [profiles] tables verbatim (we don't manage them via 'config set')
-    profiles = load_profiles()
-    for name, entries in profiles.items():
-        if not isinstance(entries, dict):
-            continue
-        lines.append("")
-        lines.append(f"[profiles.{_toml_key(name)}]")
-        lines += [f"{_toml_key(k)} = {_toml_value(v)}" for k, v in entries.items()]
-    CONFIG_FILE.write_text("\n".join(lines) + "\n")
+    target = CONFIG_FILE.resolve()  # it may be a link into a dotfiles folder
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".config-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def get(key: str) -> str:
@@ -154,12 +187,17 @@ def get(key: str) -> str:
 
 
 def set_value(key: str, value: str) -> None:
-    """Set a single config value."""
+    """Set a single config value, leaving the rest of the file as it is."""
     if key not in DEFAULTS:
         raise KeyError(f"Unknown config key: {key}. Valid keys: {', '.join(DEFAULTS.keys())}")
-    config = load()
-    config[key] = value
-    save(config)
+    wanted = {**_read_raw(), key: value}
+    text = _with_value(CONFIG_FILE.read_text(encoding="utf-8") if CONFIG_FILE.exists() else "", key, value)
+    try:
+        understood = tomllib.loads(text) == wanted
+    except tomllib.TOMLDecodeError:
+        understood = False
+    # A value spread over several lines cannot be replaced in place.
+    _write(text if understood else _dump(wanted))
 
 
 def main() -> None:
@@ -172,7 +210,7 @@ def main() -> None:
     if cmd == "show":
         config = load()
         for key, value in config.items():
-            print(f"{key} = {value}")
+            print(f"{key} = {'(set)' if value and key.endswith('_api_key') else value}")
     elif cmd == "get" and len(sys.argv) == 3:
         print(get(sys.argv[2]))
     elif cmd == "set" and len(sys.argv) == 4:
