@@ -390,8 +390,9 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
             app = GrabApp(url="", config={})
             async with app.run_test(size=(140, 50)) as pilot:
                 app.query_one("#post-gif", Toggle).value = True
+                await until(pilot, lambda: app.query_one("#post", Toggle).value)
                 app.query_one("#url").value = URL
-                await until(pilot, lambda: app.query_one("#links").display)
+                await until(pilot, lambda: app.query_one("#links").display and URL in str(app.query_one("#preview").render()))
                 self.assertIn("https://e.com/long", str(app.query_one("#links").render()))
                 self.assertFalse(app.query_one("#post-gif").display)
                 self.assertFalse(app.query_one("#g-clip").display)
