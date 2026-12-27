@@ -64,7 +64,7 @@ Each URL resolves to a gallery (multiple files), so output is a JSON array and s
 **Photos in stories require gallery-dl.** yt-dlp downloads videos reliably but drops photo-only items (its format selector doesn't match images). Install the `[stories]` extra to enable a supplemental gallery-dl pass that fills them in:
 
 ```bash
-uv pip install -e ".[stories]"
+uv sync --locked --inexact --extra stories
 ```
 
 Without gallery-dl, story/highlight downloads will skip photos and log a hint.
@@ -75,7 +75,7 @@ Without gallery-dl, story/highlight downloads will skip photos and log a hint.
 grab cobalt status    # check if container is running
 grab cobalt start     # start manually (stays running)
 grab cobalt stop      # stop and remove container
-grab cobalt pull      # pull/update cobalt image
+grab cobalt pull      # get the pinned cobalt image
 ```
 
 If you prefer a persistent cobalt instance, set the URL directly:

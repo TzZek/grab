@@ -121,7 +121,7 @@ Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archi
 grab supports tab completion via [argcomplete](https://github.com/kislyuk/argcomplete) (optional dep). Install and activate:
 
 ```bash
-uv pip install -e ".[completion]"
+uv sync --locked --inexact --extra completion
 
 # Per-user global activation (one-time setup)
 activate-global-python-argcomplete --user

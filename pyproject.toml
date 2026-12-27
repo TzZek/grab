@@ -43,3 +43,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/grab"]
+
+[tool.uv]
+# Nothing published after this date is installed. Malicious releases are usually
+# found and removed within days, so keep it about a week in the past.
+# How to update: docs/new-machine.md#updating
+exclude-newer = "2026-12-19T00:00:00Z"

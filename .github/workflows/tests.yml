@@ -19,7 +19,9 @@ jobs:
         python: ["3.11", "3.13"]
     steps:
       - run: pacman -Syu --noconfirm chromium ffmpeg git imagemagick procps-ng ttf-dejavu uv
-      - uses: actions/checkout@v5
-      - run: uv venv --python ${{ matrix.python }} && uv pip install -e .
-      - run: uvx ruff check --select F,E9 src tests
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+        with:
+          persist-credentials: false
+      - run: uv sync --locked --python ${{ matrix.python }}
+      - run: uvx ruff@0.17.7 check --select F,E9 src tests
       - run: .venv/bin/python -m unittest discover -s tests

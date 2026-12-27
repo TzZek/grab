@@ -21,7 +21,7 @@ Arch: `sudo pacman -S uv ffmpeg deno ollama cmake vulkan-headers shaderc`
 ```bash
 git clone https://github.com/TzZek/grab.git ~/dev/content/grab
 cd ~/dev/content/grab
-uv sync --extra all
+uv sync --locked --extra all
 mkdir -p ~/.local/bin && ln -sf "$PWD/.venv/bin/grab" ~/.local/bin/grab
 ```
 
@@ -54,14 +54,15 @@ re-export rather than copy.
 **Transcription: whisper.cpp with Vulkan** (works on AMD and Intel GPUs, no ROCm needed)
 
 ```bash
-git clone https://github.com/ggml-org/whisper.cpp ~/.local/src/whisper.cpp
+git clone --branch v1.9.6 --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/src/whisper.cpp
 cd ~/.local/src/whisper.cpp
 cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j --config Release
 ln -sf "$PWD/build/bin/whisper-cli" ~/.local/bin/whisper-cli
 mkdir -p ~/.local/share/whisper.cpp
 curl -L -o ~/.local/share/whisper.cpp/ggml-large-v3-turbo.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin
+echo "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69  $HOME/.local/share/whisper.cpp/ggml-large-v3-turbo.bin" | sha256sum -c
 ```
 
 If cmake cannot find SPIR-V headers, install `spirv-headers` (or build
@@ -114,3 +115,23 @@ grab doctor
 grab https://www.youtube.com/watch?v=jNQXAC9IVRw -q 360 --no-compress   # download only
 grab https://www.youtube.com/watch?v=jNQXAC9IVRw --vault                # full pipeline
 ```
+
+## Updating
+
+`uv.lock` holds the exact version and checksum of every Python package, and
+`uv sync --locked` installs those and nothing else. Nothing changes until you
+update on purpose:
+
+1. In `pyproject.toml`, move the date of `exclude-newer` to about a week ago. Newer
+   releases are ignored, because malicious ones are usually found within days.
+2. When a site stops working, update only yt-dlp: `uv lock --upgrade-package yt-dlp`.
+   For everything: `uv lock --upgrade`.
+3. Look at what changed with `git diff uv.lock`, then
+   `uv sync --locked --extra all` and run the tests:
+   `uv run --locked python -m unittest discover -s tests`
+
+The cobalt image is pinned the same way, by its checksum in `src/grab/cobalt.py`. To
+move to a newer one, `docker pull ghcr.io/imputnet/cobalt:latest`, put the digest it
+prints into that file, and restart with `grab cobalt stop` and `grab cobalt start`.
+
+Do not install grab from PyPI: the package called `grab` there is a different project.

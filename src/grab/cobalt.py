@@ -25,7 +25,9 @@ from urllib.parse import urlparse
 from grab import log
 
 CONTAINER_NAME = "grab-cobalt"
-IMAGE = "ghcr.io/imputnet/cobalt:latest"
+# One exact image: with a tag like "latest" its contents could change unseen.
+# How to update: docs/new-machine.md#updating
+IMAGE = "ghcr.io/imputnet/cobalt@sha256:01637bc0ae6668f132f66b2dd992fc71865b7373ff483a406afa81d679118fc0"
 PORT = 9000
 API_URL = f"http://localhost:{PORT}"
 COOKIES_PATH = Path("~/.config/grab/cookies.json").expanduser()

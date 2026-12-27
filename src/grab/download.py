@@ -410,7 +410,7 @@ def _supplement_with_gallery_dl(url: str, output_dir: Path, cookies_file: str | 
     invocation = _gallery_dl_invocation()
     if not invocation:
         log("warning: gallery-dl not installed — story PHOTOS will be skipped.")
-        log("  install with: uv pip install gallery-dl    (or: uv pip install -e '.[stories]')")
+        log("  install with: uv pip install gallery-dl    (or: uv sync --locked --inexact --extra stories)")
         return
 
     cmd = list(invocation) + [
@@ -484,7 +484,7 @@ def download_gallery_dl(
         raise RuntimeError(
             "yt-dlp found no video in this post, and gallery-dl (which fetches "
             "photos) is not installed.\n"
-            "  install with: uv pip install gallery-dl    (or: uv pip install -e '.[stories]')"
+            "  install with: uv pip install gallery-dl    (or: uv sync --locked --inexact --extra stories)"
         )
 
     cmd = list(invocation) + ["-D", str(output_dir), "--no-mtime"]
