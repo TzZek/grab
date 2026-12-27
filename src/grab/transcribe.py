@@ -16,10 +16,13 @@ import json
 import os
 import re
 import subprocess
+import wave
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from grab import log
+from grab.probe import probe
 from grab.progress import Progress, run_lines
 from grab.util import add_folder_paths, parse_subtitles, ytdlp_cmd
 
@@ -83,10 +86,34 @@ def _warn_on_gaps(segments: list[dict]) -> None:
 _GAP_RETRY_SECONDS = 5
 
 
-def _gaps(segments: list, duration: float) -> list[tuple[float, float]]:
+def _as_dicts(segments: Iterable) -> list[dict]:
+    return [{k: s[k] if isinstance(s, dict) else getattr(s, k) for k in ("start", "end", "text")} for s in segments]
+
+
+def _gaps(segments: list[dict], duration: float) -> list[tuple[float, float]]:
     """Where a transcript has no text for a while, the start and the end included."""
-    edges = [0.0, *(t for s in segments for t in (s.start, s.end)), duration]
+    edges = [0.0, *(t for s in segments for t in (s["start"], s["end"])), duration]
     return [(a, b) for a, b in zip(edges[::2], edges[1::2]) if b - a > _GAP_RETRY_SECONDS]
+
+
+def _fill_gaps(segments: list[dict], duration: float, prompt: str,
+               listen: Callable[[list[tuple[float, float]]], Iterable]) -> list[dict]:
+    """Transcribe the stretches without text again, without the prompt.
+
+    The prompt can make Whisper skip the rest of a 30 s window without a word.
+    listen gets the stretches and returns their segments, timed from the start of the file.
+    """
+    gaps = _gaps(segments, duration) if prompt else []
+    if not gaps:
+        return segments
+    log(f"checking {len(gaps)} stretch(es) without text again...")
+    found = [s for s in _as_dicts(listen(gaps))
+             if s["text"].strip() and any(a <= (s["start"] + s["end"]) / 2 <= b for a, b in gaps)]
+    return sorted([*segments, *found], key=lambda s: s["start"])
+
+
+def _flat(gaps: list[tuple[float, float]]) -> list[float]:
+    return [t for gap in gaps for t in gap]
 
 
 def _save_transcript(segments: list, lang: str | None, source: str,
@@ -201,13 +228,8 @@ def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, l
         for segment in segments_iter:
             segments.append(segment)
             progress.update(segment.end)
-    if initial_prompt and (gaps := _gaps(segments, info.duration)):
-        # The prompt can make Whisper skip the rest of a 30 s window without a word.
-        log(f"checking {len(gaps)} stretch(es) without text again...")
-        again, _ = wmodel.transcribe(str(input_path), language=info.language,
-                                     clip_timestamps=[t for gap in gaps for t in gap])
-        found = [s for s in again if s.text.strip() and any(a <= (s.start + s.end) / 2 <= b for a, b in gaps)]
-        segments = sorted([*segments, *found], key=lambda s: s.start)
+    segments = _fill_gaps(_as_dicts(segments), info.duration, initial_prompt, lambda gaps: wmodel.transcribe(
+        str(input_path), language=info.language, clip_timestamps=_flat(gaps))[0])
     return _save_transcript(segments, info.language, "faster-whisper", input_path, output_dir)
 
 
@@ -229,7 +251,10 @@ def _transcribe_whisper(input_path: Path, output_dir: Path, model: str, language
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt
     result = wmodel.transcribe(str(input_path), **kwargs)
-    return _save_transcript(result.get("segments", []), result.get("language"), "whisper", input_path, output_dir)
+    segments = _fill_gaps(_as_dicts(result.get("segments", [])), probe(input_path).duration_seconds or 0, initial_prompt,
+                          lambda gaps: wmodel.transcribe(str(input_path), language=result.get("language"),
+                                                         clip_timestamps=_flat(gaps))["segments"])
+    return _save_transcript(segments, result.get("language"), "whisper", input_path, output_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -277,31 +302,44 @@ def _transcribe_whisper_cpp(input_path: Path, output_dir: Path, model: str, lang
         if conv.returncode != 0:
             raise RuntimeError(f"ffmpeg failed to extract audio:\n{conv.stderr}")
 
-        out_base = tmp_dir / "out"
-        cmd = [whisper_bin, "-m", str(model_path), "-f", str(wav), "-oj", "-of", str(out_base),
-               "-l", language or "auto", "-np", "-pp"]
-        if initial_prompt:
-            cmd += ["--prompt", initial_prompt]
-        with Progress("transcribing", 100) as progress:
-            def on_line(line: str) -> bool:
-                if (m := re.search(r"progress =\s*(\d+)%", line)):
-                    progress.update(int(m[1]))
-                return m is not None
-            result = run_lines(cmd, on_line, stream="stderr")
-        if result.returncode != 0:
-            raise RuntimeError(f"whisper.cpp failed:\n{result.stderr or result.stdout}")
+        def run(files: list[Path], lang: str, prompt: str = "") -> tuple[list[list[dict]], str | None]:
+            """The segments of each file, and the language of the first."""
+            cmd = [whisper_bin, "-m", str(model_path), "-oj", "-l", lang or "auto", "-np", "-pp"]
+            for file in files:
+                cmd += ["-f", str(file), "-of", str(file.with_suffix(""))]
+            if prompt:
+                cmd += ["--prompt", prompt]
+            with Progress("transcribing", 100) as progress:
+                def on_line(line: str) -> bool:
+                    if (m := re.search(r"progress =\s*(\d+)%", line)):
+                        progress.update(int(m[1]))
+                    return m is not None
+                result = run_lines(cmd, on_line, stream="stderr")
+            if result.returncode != 0:
+                raise RuntimeError(f"whisper.cpp failed:\n{result.stderr or result.stdout}")
+            if not all(file.with_suffix(".json").exists() for file in files):
+                raise RuntimeError("whisper.cpp produced no output")
+            data = [json.loads(file.with_suffix(".json").read_text()) for file in files]
+            return [[{"start": seg["offsets"]["from"] / 1000.0, "end": seg["offsets"]["to"] / 1000.0,
+                      "text": seg["text"]} for seg in d.get("transcription", [])]
+                    for d in data], (data[0].get("result") or {}).get("language")
 
-        json_out = out_base.with_suffix(".json")
-        if not json_out.exists():
-            raise RuntimeError("whisper.cpp produced no output")
-        data = json.loads(json_out.read_text())
+        def listen(gaps: list[tuple[float, float]]) -> list[dict]:
+            files = [tmp_dir / f"gap{i}.wav" for i in range(len(gaps))]
+            for file, (a, b) in zip(files, gaps):
+                with wave.open(str(wav)) as whole, wave.open(str(file), "wb") as part:
+                    part.setparams(whole.getparams())
+                    whole.setpos(int(a * whole.getframerate()))
+                    part.writeframes(whole.readframes(int((b - a) * whole.getframerate())))
+            return [{**s, "start": a + s["start"], "end": min(a + s["end"], b)}
+                    for (a, b), found in zip(gaps, run(files, lang or "")[0]) for s in found]
 
-    segments = [
-        {"start": seg["offsets"]["from"] / 1000.0, "end": seg["offsets"]["to"] / 1000.0,
-         "text": seg["text"]}
-        for seg in data.get("transcription", [])
-    ]
-    lang = (data.get("result") or {}).get("language") or language or None
+        (segments,), lang = run([wav], language, initial_prompt)
+        lang = lang or language or None
+        with wave.open(str(wav)) as audio:
+            duration = audio.getnframes() / audio.getframerate()
+        segments = _fill_gaps(segments, duration, initial_prompt, listen)
+
     return _save_transcript(segments, lang, "whisper.cpp", input_path, output_dir)
 
 
@@ -322,7 +360,11 @@ def _transcribe_mlx_whisper(input_path: Path, output_dir: Path, model: str, lang
     if initial_prompt:
         kwargs["initial_prompt"] = initial_prompt
     result = mlx_whisper.transcribe(str(input_path), path_or_hf_repo=model, **kwargs)
-    return _save_transcript(result.get("segments", []), result.get("language"), "mlx-whisper", input_path, output_dir)
+    segments = _fill_gaps(_as_dicts(result.get("segments", [])), probe(input_path).duration_seconds or 0, initial_prompt,
+                          lambda gaps: mlx_whisper.transcribe(str(input_path), path_or_hf_repo=model,
+                                                              language=result.get("language"),
+                                                              clip_timestamps=_flat(gaps))["segments"])
+    return _save_transcript(segments, result.get("language"), "mlx-whisper", input_path, output_dir)
 
 
 # ---------------------------------------------------------------------------
