@@ -79,6 +79,16 @@ def _warn_on_gaps(segments: list[dict]) -> None:
             "the transcript may be missing speech")
 
 
+# Shorter stretches without text are ordinary pauses.
+_GAP_RETRY_SECONDS = 5
+
+
+def _gaps(segments: list, duration: float) -> list[tuple[float, float]]:
+    """Where a transcript has no text for a while, the start and the end included."""
+    edges = [0.0, *(t for s in segments for t in (s.start, s.end)), duration]
+    return [(a, b) for a, b in zip(edges[::2], edges[1::2]) if b - a > _GAP_RETRY_SECONDS]
+
+
 def _save_transcript(segments: list, lang: str | None, source: str,
                      input_path: Path, output_dir: Path) -> TranscriptInfo:
     """Common post-processing: write SRT + JSON, return TranscriptInfo."""
@@ -191,6 +201,13 @@ def _transcribe_faster_whisper(input_path: Path, output_dir: Path, model: str, l
         for segment in segments_iter:
             segments.append(segment)
             progress.update(segment.end)
+    if initial_prompt and (gaps := _gaps(segments, info.duration)):
+        # The prompt can make Whisper skip the rest of a 30 s window without a word.
+        log(f"checking {len(gaps)} stretch(es) without text again...")
+        again, _ = wmodel.transcribe(str(input_path), language=info.language,
+                                     clip_timestamps=[t for gap in gaps for t in gap])
+        found = [s for s in again if s.text.strip() and any(a <= (s.start + s.end) / 2 <= b for a, b in gaps)]
+        segments = sorted([*segments, *found], key=lambda s: s.start)
     return _save_transcript(segments, info.language, "faster-whisper", input_path, output_dir)
 
 
