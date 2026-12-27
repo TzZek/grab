@@ -1,192 +1,172 @@
-<div align="center">
+<h1 align="center">
+<img src="docs/images/hero.png" width="860" alt="grab: turn a link into the file you need. Type grab, a link, and what you want: -p discord for a video small enough to send, --clip for just the best part with captions, --post for a post as a picture, or --vault for notes that sum up what was said.">
+</h1>
 
-# grab
+**grab is a free command-line program for Linux. It downloads from YouTube, X, Instagram, TikTok and
+21 more sites, and gets the file ready to use.** Everything runs on your own computer: no sign-up, no API
+key, no tracking.
 
-**Download, clip, compress and turn videos into notes, from your terminal.**
+Already use yt-dlp? grab downloads with it too, then does the next step for you: shrink, cut,
+caption, or write it up.
+
+**[What it can do](#what-it-can-do)** · **[Install](#install)** · **[Sites](#works-with-25-sites)** · **[Docs](#docs)**
 
 [![tests](https://github.com/TzZek/grab/actions/workflows/tests.yml/badge.svg)](https://github.com/TzZek/grab/actions/workflows/tests.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
 [![MIT license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Install](#install) · [Use](#use) · [Supported sites](#supported-sites) · [Docs](#learn-more)
-
-<img src="docs/images/clip.gif" width="860" alt="grab in a terminal: a video link is pasted, its title and chapters appear, a chapter is picked and played, and it is saved with captions at a size that fits Discord">
-
-</div>
-
-- **Download** from YouTube, X, Instagram, TikTok, Reddit, Twitch and [19 more](#supported-sites)
-- **Fit a limit**: `-p discord` compresses videos, GIFs and images to under 10 MB
-- **Clip** a part of a video, with captions burned in or as a GIF
-- **Save X posts** as a picture, or as a GIF with the video playing
-- **Transcribe, summarize and tag** with models on your own computer, straight into Obsidian
-
 ## What it can do
 
-### Clip a video, with captions
+Every command has the same shape: **`grab`, then your link, then what you want.**
+With only a link, it saves the video in `~/Pictures/content/videos`.
 
 ```bash
-grab clip "https://youtube.com/watch?v=xyz" 0:24-0:44 --captions -p discord
+grab "LINK"
 ```
 
-The speech is transcribed on your computer and burned into the picture. `-p discord`
-keeps the file under 10 MB. [More about clips](docs/downloading.md#clips-and-captions)
+### Video, small enough to send
 
-<img src="docs/images/captions.gif" width="600" alt="The finished clip: a drawn train crosses a bridge at sunrise, with the spoken words as captions">
+<img align="right" src="docs/images/shrink.png" width="400" alt="A video of 46.9 MB is too big for Discord. After grab it is 8.8 MB and fits.">
 
-### Save a post, with its video playing
+Without Nitro, Discord takes files up to 10 MB. grab shrinks the video until it fits.
 
 ```bash
-grab "https://x.com/name/status/123" --post-gif --post-theme dark
+grab "LINK" -p discord
 ```
 
-<img src="docs/images/saved-post.gif" width="480" alt="A saved X post in dark mode as a GIF, with the video inside it playing">
+Other sizes: `-p telegram`, `-p email`, `-p 25MB`
 
-See the picture before you save it, and where shortened links really go without opening
-them. [More about posts](docs/posts.md)
+<br clear="right">
 
-<details>
-<summary><b>Watch it in the UI</b></summary>
-<br>
-<img src="docs/images/post.gif" width="860" alt="grab in a terminal: a link to an X post is pasted, the picture of the post is previewed in light, dark and themed colors, then saved as a picture and a GIF">
-</details>
+### Clip, with captions
 
-Pictures come in light, dark, or the colors of your current
-[Omarchy](https://omarchy.org) theme:
+<img align="right" src="docs/images/captions.gif" width="400" alt="A drawn train crosses a bridge at sunrise, with the spoken words as captions">
 
-<img src="docs/images/themes.png" width="860" alt="The same post in six looks: Light, Dark, Tokyo Night, Gruvbox, Rose Pine and Everforest">
-
-### Turn a video into notes
+Give a start and an end. grab listens to the speech, in many languages, and writes the captions
+into the video.
 
 ```bash
-grab "https://youtube.com/watch?v=xyz" --vault
+grab "LINK" --clip 0:24-0:44 --captions
 ```
 
-A summary with tags and a transcript whose times link back to the video, as two linked
-notes in Obsidian. Whisper and Ollama do the work on your computer.
-[More about notes](docs/notes.md)
+Nothing to set up. The first time, it downloads a small speech model (150 MB).
 
-<img src="docs/images/note.png" width="860" alt="Obsidian with two notes made by grab: on the left the summary with tags and key ideas, on the right the transcript with a link for each time">
+<br clear="right">
 
-<sub>The post, the video and the accounts shown here were made up for these pictures.</sub>
+### Post, as a picture
+
+<img align="right" src="docs/images/saved-post.gif" width="340" alt="A saved X post in dark mode, with the video inside it playing">
+
+Keep a post from X as an image you can send to anyone, or as a GIF with its video playing.
+
+```bash
+grab "LINK" --post-gif
+```
+
+Only the picture: `--post`
+
+Dark, as shown here: add `--post-theme dark`
+
+Needs Chromium, Chrome or Brave. [More about posts](docs/posts.md)
+
+<br clear="right">
+
+### Notes, written for you
+
+<img align="right" src="docs/images/summary.png" width="400" alt="A note in Obsidian with the source of the video, a short summary and its key ideas">
+
+Skip the hour-long talk and read what was said: a summary, and the full transcript with times.
+
+```bash
+grab "LINK" --vault
+```
+
+This saves them in [Obsidian](https://obsidian.md), a free notes app. For plain text files, use
+`--summarize` instead.
+
+Needs [Ollama](https://ollama.com) and a [one-time setup](docs/notes.md).
+
+<br clear="right">
+
+### All together
+
+Add as many as you like. This is a captioned clip that fits on Discord:
+
+```bash
+grab "LINK" --clip 0:24-0:44 --captions -p discord
+```
+
+There is more: `-a` keeps only the sound, `--gif` makes a GIF, and `-q max` gets the best quality.
+[See everything](docs/downloading.md)
+
+## Or fill in a form
+
+Rather not type options? Copy a link and run `grab` alone. It shows the video, and you pick what you want.
+
+<img src="docs/images/clip.gif" width="860" alt="The form in a terminal: a link is pasted, a chapter is picked and played, captions and the Discord size are chosen, and the clip is saved">
 
 ## Install
 
-You need Python 3.11 or later, [uv](https://docs.astral.sh/uv/), ffmpeg and ImageMagick.
-Docker is used for Instagram, X and TikTok, and a Chromium-family browser for pictures
-of X posts.
+Made and tested on Linux. macOS and Windows are untested.
+
+**1. Get** git, [ffmpeg](https://ffmpeg.org/download.html),
+[uv](https://docs.astral.sh/uv/getting-started/installation/) and [Deno](https://deno.com)
+(YouTube needs it). On Arch Linux:
+
+```bash
+sudo pacman -S git ffmpeg uv deno
+```
+
+On Ubuntu and Debian, `sudo apt install git ffmpeg`, then follow the links for uv and Deno.
+
+**2. Install grab**, and make the command work in every folder:
 
 ```bash
 git clone https://github.com/TzZek/grab.git
 cd grab
-uv venv && source .venv/bin/activate
-uv pip install -e .
-grab doctor        # says what is still missing
+uv sync --locked
+mkdir -p ~/.local/bin
+ln -s "$PWD/.venv/bin/grab" ~/.local/bin/grab
 ```
 
-For the whole pipeline with local models and Obsidian, follow
-[Setting up another machine](docs/new-machine.md).
-
-## Use
-
-Run `grab` on its own for a form that reads the link from your clipboard, shows a
-preview, and offers only what fits that link. [More about the UI](docs/ui.md)
-
-Or from the command line:
+**3. Check** that it works:
 
 ```bash
-grab "https://youtube.com/watch?v=xyz"                 # download
-grab "https://youtube.com/watch?v=xyz" -p discord      # at most 10 MB
-grab "https://youtube.com/watch?v=xyz" -a              # only the audio
-grab "https://youtube.com/watch?v=xyz" --vault         # transcript and summary as Obsidian notes
-grab clip "https://youtube.com/watch?v=xyz" 12:30-13:45 --captions
-grab "https://x.com/name/status/123" --gif             # the video as a GIF
-grab "https://x.com/name/status/123" --post            # a picture of the post
-grab "https://example.com/photo.webp" --convert jpg
-grab --batch urls.txt
+grab doctor
 ```
 
-`grab --help` lists every option. Running the same command again reuses what is
-already there; `--again` starts over.
+"Command not found"? Run `uv tool update-shell` and open a new terminal.
 
-## Supported sites
+**Only if you need it:** Docker for Instagram, X and TikTok. Chromium, Chrome or Brave for pictures
+of posts. Ollama for notes; until then, `grab doctor` lists it as missing, and everything else works.
 
-**Video and social**
+[How to update](docs/new-machine.md#updating)
 
-![YouTube](https://img.shields.io/badge/YouTube-FF0000?style=flat-square&logo=youtube&logoColor=white)
-![X](https://img.shields.io/badge/X-000000?style=flat-square&logo=x&logoColor=white)
-![Instagram](https://img.shields.io/badge/Instagram-E4405F?style=flat-square&logo=instagram&logoColor=white)
-![TikTok](https://img.shields.io/badge/TikTok-000000?style=flat-square&logo=tiktok&logoColor=white)
-![Facebook](https://img.shields.io/badge/Facebook-0866FF?style=flat-square&logo=facebook&logoColor=white)
-![Reddit](https://img.shields.io/badge/Reddit-FF4500?style=flat-square&logo=reddit&logoColor=white)
-![Bluesky](https://img.shields.io/badge/Bluesky-0285FF?style=flat-square&logo=bluesky&logoColor=white)
-![Snapchat](https://img.shields.io/badge/Snapchat-FFFC00?style=flat-square&logo=snapchat&logoColor=black)
-![Pinterest](https://img.shields.io/badge/Pinterest-BD081C?style=flat-square&logo=pinterest&logoColor=white)
-![Tumblr](https://img.shields.io/badge/Tumblr-36465D?style=flat-square&logo=tumblr&logoColor=white)
-![VK](https://img.shields.io/badge/VK-0077FF?style=flat-square&logo=vk&logoColor=white)
-![OK.ru](https://img.shields.io/badge/OK.ru-EE8208?style=flat-square&logo=odnoklassniki&logoColor=white)
-![Xiaohongshu](https://img.shields.io/badge/Xiaohongshu-FF2442?style=flat-square&logo=xiaohongshu&logoColor=white)
+## Works with 25 sites
 
-**Streaming**
+<img src="docs/images/sites.png" width="860" alt="YouTube, X, Instagram, TikTok, Reddit, Facebook, Twitch, Bluesky, Pinterest, Snapchat, SoundCloud, Bandcamp, Vimeo, Kick, Tumblr, Dailymotion, Rumble, Bilibili, Loom, VK, OK.ru, Xiaohongshu, Newgrounds, Rutube and Streamable">
 
-![Twitch](https://img.shields.io/badge/Twitch-9146FF?style=flat-square&logo=twitch&logoColor=white)
-![Kick](https://img.shields.io/badge/Kick-2b2b2b?style=flat-square&logo=kick&logoColor=white)
-![Vimeo](https://img.shields.io/badge/Vimeo-1AB7EA?style=flat-square&logo=vimeo&logoColor=white)
-![Dailymotion](https://img.shields.io/badge/Dailymotion-0A0A0A?style=flat-square&logo=dailymotion&logoColor=white)
-![Rumble](https://img.shields.io/badge/Rumble-85C742?style=flat-square&logo=rumble&logoColor=white)
-![Bilibili](https://img.shields.io/badge/Bilibili-00A1D6?style=flat-square&logo=bilibili&logoColor=white)
-![Rutube](https://img.shields.io/badge/Rutube-100943?style=flat-square)
-![Streamable](https://img.shields.io/badge/Streamable-0F90FA?style=flat-square)
-![Loom](https://img.shields.io/badge/Loom-625DF5?style=flat-square&logo=loom&logoColor=white)
-![Newgrounds](https://img.shields.io/badge/Newgrounds-D98200?style=flat-square&logo=newgrounds&logoColor=white)
+Podcasts, web articles, PDFs and direct links to files work too.
 
-**Music**
+For Instagram, X and TikTok, grab starts a second downloader, [cobalt](docs/cobalt.md), in Docker on
+your own computer. For posts that only open when you are logged in,
+[grab can use your browser's login](docs/cobalt.md#logins).
 
-![SoundCloud](https://img.shields.io/badge/SoundCloud-FF5500?style=flat-square&logo=soundcloud&logoColor=white)
-![Bandcamp](https://img.shields.io/badge/Bandcamp-408294?style=flat-square&logo=bandcamp&logoColor=white)
+## Docs
 
-Podcast feeds, web articles, PDFs, and direct links to images, video or audio work too.
-Some sites only show posts to people who are [logged in](docs/cobalt.md#logins).
-
-## Learn more
-
-| | |
-|---|---|
-| [The interactive UI](docs/ui.md) | keys, preview, queue, playlists |
-| [Downloading](docs/downloading.md) | quality, playlists, clips, size limits, images, articles, supported sites |
-| [Posts on X](docs/posts.md) | pictures and GIFs of posts, themes, full links |
-| [Transcripts, summaries and notes](docs/notes.md) | choosing models, topic tags, Obsidian |
-| [Logins, cobalt and Instagram stories](docs/cobalt.md) | content that needs an account |
-| [Settings](docs/config.md) | every setting, profiles, shell completion, use from scripts |
-| [Setting up another machine](docs/new-machine.md) | the full local setup, step by step |
-
-## Tests
-
-```bash
-uv run python -m unittest discover -s tests    # offline
-```
+- **[Downloading](docs/downloading.md)**: quality, size limits, clips, images, articles
+- **[The form](docs/ui.md)**: keys, preview, queue, playlists
+- **[Posts on X](docs/posts.md)**: themes, GIFs, full links
+- **[Notes](docs/notes.md)**: transcripts, summaries, tags, Obsidian
+- **[Logins](docs/cobalt.md)**: content that needs an account
+- **[Settings](docs/config.md)**: folders, defaults, profiles, scripts
+- **[Full setup](docs/new-machine.md)**: every step on a new computer, and updating safely
 
 ## Credits
 
-grab puts a form and a workflow around other people's work. Most of all:
+Built on [cobalt](https://github.com/imputnet/cobalt), [yt-dlp](https://github.com/yt-dlp/yt-dlp),
+[FFmpeg](https://ffmpeg.org), [Whisper](https://github.com/openai/whisper),
+[Ollama](https://github.com/ollama/ollama) and [more](docs/credits.md). grab is not affiliated
+with them or with the sites above. Respect creators, copyright and each site's terms.
 
-- [cobalt](https://github.com/imputnet/cobalt) by imput (AGPL-3.0) downloads from Instagram,
-  X, TikTok, Facebook, Pinterest, Snapchat and Xiaohongshu. grab runs its official,
-  unmodified Docker image on your own computer and contains none of its code. If it is
-  useful to you, [cobalt.tools](https://cobalt.tools) is worth a visit.
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) downloads from everywhere else
-- [FFmpeg](https://ffmpeg.org) and [ImageMagick](https://imagemagick.org) cut, convert and compress
-- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and
-  [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT) transcribe
-- [Ollama](https://github.com/ollama/ollama) (MIT) runs the models for summaries, and
-  [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0) picks the tags
-- [Textual](https://github.com/Textualize/textual) (MIT) draws the UI,
-  [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) reads articles, and
-  [PyMuPDF](https://github.com/pymupdf/PyMuPDF) (AGPL-3.0) reads PDFs
-
-None of these projects, nor the sites above, are affiliated with grab or endorse it.
-You are responsible for what you download and how you use it: respect creators, copyright
-and each site's terms.
-
-## License
-
-grab's own code is [MIT](LICENSE). The projects above keep their own licenses.
+grab's own code is [MIT](LICENSE). The post, video and accounts in the pictures are made up.

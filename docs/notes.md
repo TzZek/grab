@@ -4,6 +4,8 @@ From a video to a searchable note, on your own computer.
 
 <img src="images/note.png" width="860" alt="Obsidian with a summary note and its transcript, both made by grab">
 
+<img src="images/pipeline.png" width="860" alt="Listen with Whisper, summarize with Ollama, add tags, save in Obsidian">
+
 ## Full pipeline
 
 Download + transcribe + summarize in one command:

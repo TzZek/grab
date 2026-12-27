@@ -17,6 +17,8 @@ grab "https://x.com/name/status/123" --post --post-theme omarchy   # colors of y
 grab post "https://x.com/name/status/123"                   # text and full links as JSON
 ```
 
+<img src="images/themes.png" width="860" alt="The same post in six looks: Light, Dark, Tokyo Night, Gruvbox, Rose Pine and Everforest">
+
 In the UI these are the "Post" rows, which appear for links to X posts. "Dark mode"
 gives the picture and the GIF a dark look, and "Omarchy theme" the colors of the theme
 your desktop has at that moment (only offered on [Omarchy](https://omarchy.org)). The
