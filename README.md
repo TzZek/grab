@@ -138,7 +138,7 @@ grab doctor
 "Command not found"? Run `uv tool update-shell` and open a new terminal.
 
 **Only if you need it:** Docker for Instagram, X and TikTok. Chromium, Chrome or Brave for pictures
-of posts. Ollama for notes; until then, `grab doctor` lists it as missing, and everything else works.
+of posts. Ollama for notes. Until you add them, `grab doctor` shows a warning, and everything else works.
 
 [How to update](docs/new-machine.md#updating)
 

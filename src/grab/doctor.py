@@ -4,7 +4,8 @@ Run: grab doctor
 
 Reads the current config and checks only what that config actually uses, so a
 machine set up for download-only is not told to install a summarizer. Exits
-non-zero when a required piece is missing.
+non-zero when a required piece is missing. Ollama is the default summarizer, but
+downloads work without it, so a missing one is only a warning.
 """
 
 from __future__ import annotations
@@ -154,12 +155,15 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
             host = f"http://{host}"
         tags = _http_json(f"{host}/api/tags")
         if tags is None:
-            add(FAIL, "ollama", f"not reachable at {host}; start it: systemctl start ollama")
+            add(WARN, "ollama", f"not reachable at {host}; only summaries and notes need it. "
+                                "Install it from https://ollama.com, or start it: systemctl start ollama")
         else:
+            from grab.summarize import DEFAULT_OLLAMA_MODEL
+            model = s_model or DEFAULT_OLLAMA_MODEL
             names = [m.get("name", "") for m in tags.get("models", [])]
-            has = (not s_model) or s_model in names or f"{s_model}:latest" in names
-            add(OK if has else FAIL, "ollama model",
-                s_model if has else f"{s_model} not pulled; run: ollama pull {s_model}")
+            has = model in names or f"{model}:latest" in names
+            add(OK if has else WARN, "ollama model",
+                model if has else f"{model} not pulled; only summaries and notes need it. Run: ollama pull {model}")
     elif s_backend:
         add(OK, "summarization", f"{s_backend} ({s_model or 'default model'})")
 

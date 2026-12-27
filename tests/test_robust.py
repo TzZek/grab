@@ -316,11 +316,28 @@ class Words(ServerCase):
         self.assertEqual(check(side_effect=subprocess.TimeoutExpired("docker", 10))[0], "warn")
         self.assertIn("http://pc:1", check({"cobalt_api": "http://pc:1"})[2])
 
+    def doctor_rows(self, cfg, tags):
+        """All rows for a computer without saved logins, so nothing asks YouTube about them."""
+        with patch.object(doctor, "_http_json", return_value=tags), patch("grab.cobalt.COOKIES_PATH", self.dir / "none.json"), \
+                patch.object(doctor, "_cobalt", return_value=("ok", "cobalt", "")):
+            return doctor.run_checks(cfg)
+
     def test_doctor_says_when_the_tag_model_is_missing(self):
         found = {"tags_backend": "decision", "tags_api_base": "http://localhost:1", "tags_model": "kev:9b"}
         for names, status in ((["kev:9b"], "ok"), (["other"], "warn")):
-            with patch.object(doctor, "_http_json", return_value={"models": [{"name": n} for n in names]}):
-                self.assertEqual([s for s, name, _ in doctor.run_checks(found) if name == "decision tagger"], [status])
+            rows = self.doctor_rows(found, {"models": [{"name": n} for n in names]})
+            self.assertEqual([s for s, name, _ in rows if name == "decision tagger"], [status])
+
+    def test_doctor_only_warns_about_ollama(self):
+        def check(tags, model=""):
+            rows = self.doctor_rows({"summarize_backend": "ollama", "summarize_model": model}, tags)
+            return [(status, detail) for status, name, detail in rows if name.startswith("ollama")]
+        [(status, detail)] = check(None)
+        self.assertEqual(status, "warn")
+        self.assertIn("only summaries and notes need it", detail)
+        pulled = {"models": [{"name": "llama3.2:latest"}]}
+        self.assertEqual(check(pulled), [("ok", "llama3.2")])  # what is used when no model is set
+        self.assertEqual(check(pulled, "qwen3.8:27b")[0][0], "warn")
 
 
 class Settings(TempDirCase):

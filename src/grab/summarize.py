@@ -22,6 +22,8 @@ from pathlib import Path
 from grab import log, log_file, progress, vlog
 from grab.util import add_folder_paths, parse_srt
 
+DEFAULT_OLLAMA_MODEL = "llama3.2"  # when no summarize_model is configured
+
 DEFAULT_PROMPT = """You are summarizing a video transcript into a thorough reference note.
 
 Rules:
@@ -515,7 +517,7 @@ def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, *
         import ollama
     except ImportError:
         raise RuntimeError("ollama not installed. Install: pip install ollama")
-    model = model or "llama3.2"
+    model = model or DEFAULT_OLLAMA_MODEL
     log(f"summarizing with ollama ({model})...")
     stream_progress = _StreamProgress()
     stream_progress.begin()
