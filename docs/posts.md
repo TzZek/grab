@@ -3,6 +3,8 @@
 Save a post as a picture: name, text, photos or a still of the video, the quoted
 post, date and numbers.
 
+<img src="images/post.gif" width="860" alt="The UI: a post is previewed in light, dark and themed colors, then saved as a picture and a GIF">
+
 ```bash
 grab "https://x.com/name/status/123" --post                 # picture of the post
 grab "https://x.com/name/status/123" --post --full-links    # with links written out in full

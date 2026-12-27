@@ -2,6 +2,8 @@
 
 From a video to a searchable note, on your own computer.
 
+<img src="images/note.png" width="860" alt="Obsidian with a summary note and its transcript, both made by grab">
+
 ## Full pipeline
 
 Download + transcribe + summarize in one command:

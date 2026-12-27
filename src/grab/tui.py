@@ -434,6 +434,9 @@ class GrabApp(App):
         self._desktop = omarchy.current()  # the colors of the desktop, None without Omarchy
         self._may_have_video = True  # False once a post turned out to have none
 
+    def format_title(self, title: str, sub_title: str) -> Content:
+        return Content.assemble(title, (f"  {sub_title}", "dim"))
+
     # ---- layout --------------------------------------------------------
 
     def compose(self) -> ComposeResult:

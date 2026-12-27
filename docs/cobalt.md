@@ -16,6 +16,13 @@ grab "https://www.instagram.com/reel/abc123"
 # grab will: start cobalt → download → stop cobalt
 ```
 
+cobalt is made by [imput](https://github.com/imputnet/cobalt) and licensed under
+[AGPL-3.0](https://github.com/imputnet/cobalt/blob/main/api/LICENSE). grab uses its official
+image as it is. Hosted instances such as `api.cobalt.tools` are
+[not meant for other projects](https://github.com/imputnet/cobalt/blob/main/docs/api.md)
+without permission, which is why grab starts your own. Only set `cobalt_api` to an instance
+that is yours or whose owner agreed.
+
 ## Logins
 
 Instagram, Twitter, and Reddit require cookies even through cobalt. Log in with your
