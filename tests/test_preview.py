@@ -369,9 +369,10 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
         app = GrabApp(url="https://e.com/v.mp4", config=MANUAL, terminal=graphics.Terminal("kitty", (7, 17)))
         with patch("grab.preview.find_source", return_value=source), patch("grab.preview.still", still):
             async with app.run_test(size=(130, 45)) as pilot:
-                first = app.query_one("#frame-start")
+                first, last = app.query_one("#frame-start"), app.query_one("#frame-end")
                 await pilot.press("ctrl+t")
-                await self._until(pilot, lambda: first.shown)
+                await self._until(pilot, lambda: first.shown and last.shown)
+                await app.workers.wait_for_complete()  # an update now would cancel what is still running
                 self.assertEqual(asked, [str(red)] * 2 + [str(blue)] * 2)
                 app._update_frames()  # nothing changed, so nothing is fetched again
                 await app.workers.wait_for_complete()
