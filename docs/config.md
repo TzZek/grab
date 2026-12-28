@@ -114,7 +114,7 @@ grab <url> --profile podcast --no-archive   # explicit flags always win
 
 Profile values are additive: they fill in for flags you did not pass on the command line. Anything you pass explicitly (including `--no-archive`, `--no-pdf`, etc.) overrides the profile.
 
-Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archive`, `pdf`, `summarize`, `transcribe`, `preset`, `quality`, `convert`, `audio_only`, `no_compress`, `gif`, `gif_fps`, `gif_width`, `clip`, `captions`, `keep`, `json`, `language`, `transcribe_backend`, `transcribe_model`, `summarize_backend`, `summarize_model`.
+Valid profile keys mirror the long flag names (with `-` or `_`): `vault`, `archive`, `pdf`, `summarize`, `transcribe`, `preset`, `quality`, `convert`, `audio_only`, `no_compress`, `gif`, `gif_fps`, `gif_width`, `clip`, `captions`, `vertical`, `vertical_crop`, `keep`, `json`, `language`, `transcribe_backend`, `transcribe_model`, `summarize_backend`, `summarize_model`.
 
 ## Shell completion
 

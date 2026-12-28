@@ -579,6 +579,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "faster-whisper" },
+    { name = "gallery-dl" },
     { name = "httpx" },
     { name = "numpy" },
     { name = "ollama" },
@@ -592,13 +593,9 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "argcomplete" },
-    { name = "gallery-dl" },
 ]
 completion = [
     { name = "argcomplete" },
-]
-stories = [
-    { name = "gallery-dl" },
 ]
 
 [package.metadata]
@@ -606,7 +603,7 @@ requires-dist = [
     { name = "argcomplete", marker = "extra == 'completion'", specifier = ">=3.0" },
     { name = "cryptography", specifier = ">=42" },
     { name = "faster-whisper", specifier = ">=1.0" },
-    { name = "gallery-dl", marker = "extra == 'stories'", specifier = ">=1.27" },
+    { name = "gallery-dl", specifier = ">=1.27" },
     { name = "grab", extras = ["stories", "completion"], marker = "extra == 'all'" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "numpy", specifier = ">=1.26" },

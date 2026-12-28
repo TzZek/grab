@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import grab
-from grab import dim, history, log, log_file, omarchy
+from grab import dim, history, log, log_file, omarchy, vertical
 from grab.clip import ClipRange, cut, parse_range, write_sidecar
 from grab.compress import compress
 from grab.config import load as load_config
@@ -91,6 +91,8 @@ Examples:
   grab clip video.mp4 0:10-0:40 --captions -p discord
   grab --batch urls.txt -p discord      batch download from a file
   grab <url> <url> <url>                several links, one after the other
+  grab <url> --vertical                 make it fit Shorts, TikTok and Reels (9:16)
+  grab <web page> --video               the video on a page that is mainly text
   grab <x post> --post                  a picture of a post on X, with its photos
   grab <x post> --post-gif              also a GIF in which the post's video plays
   grab <playlist> --items 1-3,7         some videos of a playlist (or: --items all)
@@ -146,6 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Get only part of a video or audio, e.g. 12:30-13:45, 90-120, 1:02:03- (to the end)")
     p.add_argument("--captions", action="store_true",
                    help="Transcribe the speech and burn it into the video as captions")
+    p.add_argument("--vertical", action="store_true",
+                   help="Make the video vertical (9:16) for Shorts, TikTok and Reels, with a blurred background")
+    p.add_argument("--vertical-crop", action="store_true",
+                   help="Make it vertical by cutting off the sides instead")
+    p.add_argument("--video", action="store_true",
+                   help="Get the video on a web page that is mainly text, like a news story")
     p.add_argument("--items", metavar="LIST",
                    help="Which videos of a playlist, channel or album to get: all, or numbers like 1-3,7")
     p.add_argument("--post", action="store_true",
@@ -530,13 +538,13 @@ def run_image(url: str, args: argparse.Namespace, config: dict) -> None:
         log_file("saved", info.path)
 
 
-def run_article(url: str, args: argparse.Namespace, config: dict) -> None:
+def run_article(url: str, args: argparse.Namespace, config: dict, min_chars: int = 0) -> None:
     """Pipeline for articles: fetch → extract → archive/pdf → summarize → obsidian."""
     from grab.article import process_article
 
     out_dir = get_output_dir(args.dir, config, "articles")
     cookies = config.get("cookies_from_browser", "")
-    article_info = process_article(url, out_dir, cookies_from_browser=cookies)
+    article_info = process_article(url, out_dir, cookies_from_browser=cookies, min_chars=min_chars)
 
     # Optional preservation: archive.today submission and PDF snapshot.
     # CLI flags override config; config defaults to off.
@@ -635,15 +643,15 @@ def _run_gallery(items: list, url: str, out_dir: Path, args: argparse.Namespace,
 
 
 def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
-    from grab.detect import ARTICLE, IMAGE, MEDIA, PDF, PODCAST, detect
+    from grab.detect import ARTICLE, IMAGE, MEDIA, PDF, PODCAST, detect, detect_from_url, knows_video
 
     clip = parse_range(args.clip) if args.clip else None
-    if clip or args.captions:
+    if clip or args.captions or _vertical_style(args):
         local = Path(url).expanduser()
         if local.is_file():
             return run_local(local, clip, args, config)
 
-    content_type = detect(url)
+    content_type = MEDIA if args.video else detect(url)
     log(f"detected: {content_type}")
     post = None
     if _wants_post(args):
@@ -669,21 +677,25 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
     if content_type != MEDIA:
         if clip:
             raise ValueError(f"--clip works on video and audio links, and this is a {content_type} link")
-        if args.captions:
-            log("warning: --captions only applies to videos, ignoring it")
+        for flag, given in (("--captions", args.captions), ("--vertical", _vertical_style(args))):
+            if given:
+                log(f"warning: {flag} only applies to videos, ignoring it")
 
     if content_type == PDF:
         return run_pdf(url, args, config)
     if content_type == IMAGE:
         return run_image(url, args, config)
     if content_type == ARTICLE:
-        return run_article(url, args, config)
+        run_article(url, args, config)
+        if not args.json and knows_video(url):
+            log(dim("  tip: if you wanted the video on this page, add --video"))
+        return
     if content_type == PODCAST:
         return run_podcast(url, args, config)
 
     # MEDIA — original download + compress pipeline. Stories/highlights bundle
     # into a per-session subfolder since each URL resolves to many files.
-    from grab.download import is_instagram_story
+    from grab.download import NotOneVideo, is_instagram_story
     if is_instagram_story(url):
         if clip:
             raise ValueError("--clip needs a link to a single video, not a set of stories")
@@ -703,9 +715,22 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
 
     # Everything worth keeping is written to out_dir, so the raw download can go.
     with temp_dir() as tmp:
-        result = download(url=url, output_dir=tmp, cobalt_api=cobalt, quality=quality,
-                          audio_only=args.audio_only, cookies_from_browser=cookies, clip=clip,
-                          title=post.title or post.handle if post else "")
+        try:
+            result = download(url=url, output_dir=tmp, cobalt_api=cobalt, quality=quality,
+                              audio_only=args.audio_only, cookies_from_browser=cookies, clip=clip,
+                              title=post.title or post.handle if post else "",
+                              only_video=post is not None and [m.kind for m in post.media] == ["video"])
+        except RuntimeError as e:
+            wants_video = args.video or clip or args.audio_only or args.gif or args.captions or _vertical_style(args)
+            if isinstance(e, NotOneVideo) or wants_video or detect_from_url(url):
+                raise
+            # That this page is there for its video was a guess.
+            log("could not get a video or photos from this page, trying its text")
+            try:
+                return run_article(url, args, config, min_chars=1000)
+            except Exception as no_text:  # noqa: BLE001 - the first problem says more
+                grab.vlog(str(no_text))
+                raise e from None
         _finish_media(result, url, out_dir, args, config, clip=clip,
                       on_saved=lambda files: history.add(url, options, files))
 
@@ -715,7 +740,12 @@ def _wants_post(args: argparse.Namespace) -> bool:
 
 
 def _wants_media_of_post(args: argparse.Namespace) -> bool:
-    return any((args.post_media, args.transcribe, args.summarize, args.vault, args.gif, args.audio_only, args.captions))
+    return any((args.post_media, args.transcribe, args.summarize, args.vault, args.gif, args.audio_only, args.captions,
+                _vertical_style(args)))
+
+
+def _vertical_style(args: argparse.Namespace) -> str:
+    return vertical.CROP if args.vertical_crop else vertical.BLUR if args.vertical else ""
 
 
 def _look_up(url: str, config: dict) -> Post | None:
@@ -831,6 +861,7 @@ def _file_options(args: argparse.Namespace, config: dict, quality: str, clip: Cl
         "preset": str(preset).lower() if preset else None, "keep": args.keep,
         "gif": [args.gif_fps, args.gif_width] if args.gif else None,
         "captions": args.captions and [args.language, args.transcribe_model],
+        "vertical": _vertical_style(args),
         "to": str(Path(args.output).absolute() if args.output else out_dir.absolute()),
     }
     return {k: v for k, v in options.items() if v}
@@ -849,7 +880,7 @@ def _reuse(files: list[Path], url: str, args: argparse.Namespace, config: dict) 
 
 
 def run_local(source: Path, clip: ClipRange | None, args: argparse.Namespace, config: dict) -> None:
-    """Clip or caption a file that is already on disk. The original is not changed."""
+    """Clip, caption or reshape a file that is already on disk. The original is not changed."""
     from grab.obsidian import load_video_metadata
 
     if not probe(source).duration_seconds:
@@ -866,12 +897,38 @@ def run_local(source: Path, clip: ClipRange | None, args: argparse.Namespace, co
             folder = Path(args.dir) if args.dir else source.parent
             folder.mkdir(parents=True, exist_ok=True)
             ext = ".mp4" if info.media_type == "video" else work.suffix
-            name = f"{source.stem}_{clip.label if clip else 'captioned'}{ext}"
+            name = f"{source.stem}_{clip.label if clip else 'captioned' if args.captions else 'vertical'}{ext}"
             args = argparse.Namespace(**{**vars(args), "output": str(deduplicate(folder / name))})
         _finish_media(info, url, source.parent, args, config, clip=clip)
 
 
-def _add_captions(info, url: str, args: argparse.Namespace, config: dict):
+def _edit(info, url: str, args: argparse.Namespace, config: dict):
+    """Make a downloaded video vertical and burn in captions, as asked.
+    Returns (info, transcript or None)."""
+    style = _vertical_style(args)
+    if style and info.media_type != "video":
+        log("warning: --vertical needs a video, skipping it")
+        style = ""
+    elif style and vertical.is_vertical(info.width, info.height):
+        log("already vertical")
+        style = ""
+    transcript = None
+    if args.captions:
+        captioned, transcript = _add_captions(info, url, args, config, style)
+        if captioned is not info:
+            return captioned, transcript
+    if style:
+        info = _probe_again(vertical.reshape(Path(info.path), style), info)
+    return info, transcript
+
+
+def _probe_again(path: Path, before):
+    info = probe(path)
+    info.uploader = before.uploader
+    return info
+
+
+def _add_captions(info, url: str, args: argparse.Namespace, config: dict, style: str):
     """Burn captions into a downloaded video. Returns (info, transcript or None)."""
     import json
 
@@ -887,9 +944,7 @@ def _add_captions(info, url: str, args: argparse.Namespace, config: dict):
     if not any(s["text"].strip() for s in segments):
         log("warning: no speech found, so there are no captions to add")
         return info, transcript
-    captioned = probe(burn(path, segments))
-    captioned.uploader = info.uploader
-    return captioned, transcript
+    return _probe_again(burn(path, segments, style), info), transcript
 
 
 def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, config: dict,
@@ -899,14 +954,13 @@ def _finish_media(result, url: str, out_dir: Path, args: argparse.Namespace, con
     if isinstance(result, list):
         if clip:
             raise ValueError("--clip needs a post with a single video")
-        if args.captions:
-            log("warning: --captions does not apply to posts with several items, ignoring it")
+        for flag, given in (("--captions", args.captions), ("--vertical", _vertical_style(args))):
+            if given:
+                log(f"warning: {flag} does not apply to posts with several items, ignoring it")
         on_saved(_run_gallery(result, url, out_dir, args, config))
         return
 
-    info, transcript = result, None
-    if args.captions:
-        info, transcript = _add_captions(info, url, args, config)
+    info, transcript = _edit(result, url, args, config)
     stem_suffix = f"_{clip.label}" if clip else ""
     downloaded_path = Path(info.path)
     uploader = info.uploader

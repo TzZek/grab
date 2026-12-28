@@ -1,10 +1,10 @@
 # Logins, cobalt and Instagram stories
 
-Instagram, X and TikTok downloads go through [cobalt](https://github.com/imputnet/cobalt), which grab runs in Docker.
+Posts with photos on Instagram, X and a few other sites go through [cobalt](https://github.com/imputnet/cobalt), which grab runs in Docker.
 
 ## How it works
 
-grab automatically spins up a [cobalt](https://github.com/imputnet/cobalt) Docker container when downloading from platforms where yt-dlp needs authentication (Instagram, Twitter/X, TikTok, etc.). The container stops automatically when grab exits, unless it was already running (for example from `grab cobalt start`). It only listens on localhost, since it holds your logged-in sessions.
+grab automatically spins up a [cobalt](https://github.com/imputnet/cobalt) Docker container for posts that can have photos, which yt-dlp leaves out (Instagram, Twitter/X, Facebook, Pinterest, Snapchat, Xiaohongshu). Links to a single video, such as Reels, TikToks and X posts with only a video, are downloaded directly, which is faster and needs no Docker; cobalt then only helps out if the direct way fails. The container stops automatically when grab exits, unless it was already running (for example from `grab cobalt start`). It only listens on localhost, since it holds your logged-in sessions.
 
 ```bash
 # First time: pull the cobalt image
@@ -12,7 +12,7 @@ grab cobalt pull
 
 # That's it, grab handles the rest automatically.
 # When you run:
-grab "https://www.instagram.com/reel/abc123"
+grab "https://www.instagram.com/p/abc123"
 # grab will: start cobalt → download → stop cobalt
 ```
 
@@ -61,13 +61,7 @@ Cookie source is auto-resolved in this order:
 
 Each URL resolves to a gallery (multiple files), so output is a JSON array and standard compression/preset flags apply to every item.
 
-**Photos in stories require gallery-dl.** yt-dlp downloads videos reliably but drops photo-only items (its format selector doesn't match images). Install the `[stories]` extra to enable a supplemental gallery-dl pass that fills them in:
-
-```bash
-uv sync --locked --inexact --extra stories
-```
-
-Without gallery-dl, story/highlight downloads will skip photos and log a hint.
+yt-dlp gets the videos in stories but drops the photos, so gallery-dl, which is installed with grab, fills those in.
 
 ## Manual control
 

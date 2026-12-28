@@ -1,6 +1,7 @@
 """Shared pieces for the test suite. Everything runs offline."""
 
 import atexit
+import contextlib
 import http.server
 import os
 import shutil
@@ -60,7 +61,8 @@ class ServerCase(TempDirCase):
                     self.send_header(key, value)
                 self.send_header("content-length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                with contextlib.suppress(ConnectionError):  # grab stops reading when it knows enough
+                    self.wfile.write(body)
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()

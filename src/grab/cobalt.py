@@ -32,7 +32,9 @@ PORT = 9000
 API_URL = f"http://localhost:{PORT}"
 COOKIES_PATH = Path("~/.config/grab/cookies.json").expanduser()
 
-# Platforms where yt-dlp needs auth but cobalt handles natively.
+# Platforms where a post can have photos, which yt-dlp leaves out, or where
+# yt-dlp needs a login and cobalt does not. Links to one video are tried
+# without cobalt first (see _is_only_video in download.py).
 # Reddit is intentionally NOT here: cobalt's Reddit fetch currently fails
 # (error.api.fetch.fail), while yt-dlp handles it fine once given the decrypted
 # reddit cookies from cookies.json (see _ytdlp_cookie_args in download.py).
@@ -453,8 +455,9 @@ def stop() -> None:
     if not _container_exists():
         return
     log("stopping cobalt container...")
-    _run(["docker", "stop", CONTAINER_NAME], check=False)
-    _run(["docker", "rm", CONTAINER_NAME], check=False)
+    # "docker stop" waits ten seconds, because cobalt does not react to being
+    # asked. It keeps nothing, so there is no harm in ending it at once.
+    _run(["docker", "rm", "-f", CONTAINER_NAME], check=False)
 
 
 def ensure_running(cookies_from_browser: str = "") -> str:

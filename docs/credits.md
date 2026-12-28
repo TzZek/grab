@@ -2,11 +2,12 @@
 
 grab puts a form and a workflow around other people's work. Most of all:
 
-- [cobalt](https://github.com/imputnet/cobalt) by imput (AGPL-3.0) downloads from Instagram,
-  X, TikTok, Facebook, Pinterest, Snapchat and Xiaohongshu. grab runs its official,
+- [cobalt](https://github.com/imputnet/cobalt) by imput (AGPL-3.0) downloads posts from Instagram,
+  X, Facebook, Pinterest, Snapchat and Xiaohongshu. grab runs its official,
   unmodified Docker image on your own computer and contains none of its code. If it is
   useful to you, [cobalt.tools](https://cobalt.tools) is worth a visit.
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) downloads from everywhere else
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) downloads from everywhere else, and
+  [gallery-dl](https://github.com/mikf/gallery-dl) (GPL-2.0) gets photos and artwork
 - [FFmpeg](https://ffmpeg.org) and [ImageMagick](https://imagemagick.org) cut, convert and compress
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and
   [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT) transcribe

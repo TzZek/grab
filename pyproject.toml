@@ -21,6 +21,8 @@ dependencies = [
     "cryptography>=42",
     # Turns video frames into characters for the UI's live preview.
     "numpy>=1.26",
+    # Photos: posts, albums and artwork, which yt-dlp does not do.
+    "gallery-dl>=1.27",
     # URL auto-detection routes PDFs and articles here without any opt-in,
     # so the extractors must be present or a plain `grab <url>` crashes.
     "pymupdf>=1.24",
@@ -33,7 +35,7 @@ dependencies = [
 grab = "grab.cli:main"
 
 [project.optional-dependencies]
-stories = ["gallery-dl>=1.27"]
+stories = []  # now always included; the name still works
 completion = ["argcomplete>=3.0"]
 all = ["grab[stories,completion]"]
 

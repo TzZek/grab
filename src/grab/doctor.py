@@ -70,7 +70,7 @@ def _cobalt(cfg: dict) -> tuple[str, str, str]:
     api = cfg.get("cobalt_api") or os.environ.get("GRAB_COBALT_API")
     if api:
         return (OK, "cobalt", api) if _http_up(api) else (WARN, "cobalt", f"not reachable at {api}")
-    without = "Instagram, X and TikTok downloads only go through yt-dlp"
+    without = "posts with photos on Instagram and X may come without some of them"
     if not shutil.which("docker"):
         return WARN, "cobalt", f"needs Docker, which is not installed; {without}"
     try:

@@ -94,6 +94,9 @@ work on the clip: `-p`, `--gif`, `-a`, `--transcribe`, `--vault` and so on.
 
 - Where yt-dlp does the download, only the requested part is fetched, so a clip
   from a long VOD is quick. Other sources are downloaded whole and then cut.
+- `--vertical` makes the video 1080x1920 for Shorts, TikTok and Reels, with a blurred
+  copy of itself as the background. `--vertical-crop` fills the height and cuts off the
+  sides instead. Both also work without `--clip`, and on files you already have.
 - `--captions` transcribes the speech with your configured backend and burns it
   into the picture. It also works without `--clip`, on the whole video.
 - Clips of local files are saved next to the original, which is never changed.
@@ -104,11 +107,22 @@ work on the clip: `-p`, `--gif`, `-a`, `--transcribe`, `--vault` and so on.
 
 ## Supported platforms
 
-URLs from these platforms route straight to the media pipeline (cobalt where it helps, yt-dlp otherwise):
+URLs from these platforms route straight to the media pipeline (cobalt for posts that can have photos, yt-dlp otherwise):
 
 YouTube, Instagram, Twitter/X, TikTok, Facebook (incl. `fb.watch`), Reddit (incl. `redd.it`), Pinterest, Snapchat, Tumblr, Bluesky, Twitch, Kick, Vimeo, Dailymotion, Rumble, Streamable, Loom, Bilibili, VK, OK.ru, Rutube, Newgrounds, Xiaohongshu, SoundCloud, Bandcamp.
 
-Anything else is classified by file extension or Content-Type (image, PDF, podcast feed) and falls back to the article pipeline for HTML pages.
+Any other link is looked at first. Files are recognized by their type (image, PDF, video, podcast feed). For web pages, grab decides like this:
+
+1. A page that says it is a video is downloaded as one.
+2. A page that says it is an article, or has the address of a news story, is saved as text.
+3. Otherwise it is downloaded if [yt-dlp](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) (over 1,000 sites) or [gallery-dl](https://github.com/mikf/gallery-dl/blob/master/docs/supportedsites.md) (photos and artwork) knows the site, and saved as text if not.
+
+If that guess is wrong, say what you want:
+
+```bash
+grab "https://news.site/story" --video   # the video in an article
+grab article "https://site/page"         # the text, whatever else is there
+```
 
 ### Twitch and Kick VODs
 

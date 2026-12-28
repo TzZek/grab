@@ -97,6 +97,9 @@ def compress(
     if not duration or duration <= 0:
         raise ValueError("Cannot compress: unable to determine duration")
 
+    if (info.height or 0) > (info.width or 0):
+        max_w, max_h = max_h, max_w  # the limits are for a video lying on its side
+
     has_video = info.media_type != "audio" and info.codec is not None
     has_audio = info.audio_codec is not None
 

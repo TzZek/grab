@@ -68,13 +68,13 @@ CUSTOM = "__custom__"
 # Which option groups make sense for which detected content type. Unknown
 # URLs show everything; the CLI auto-detects at run time anyway.
 _GROUPS_FOR = {
-    MEDIA: {"size", "video", "clip", "gif", "speech"},
+    MEDIA: {"size", "video", "clip", "shape", "gif", "speech"},
     PODCAST: {"video", "speech"},
     IMAGE: {"size", "image"},
     PDF: {"speech"},
     ARTICLE: {"article", "speech"},
 }
-_ALL_GROUPS = {"size", "video", "clip", "gif", "image", "article", "speech"}
+_ALL_GROUPS = {"size", "video", "clip", "shape", "gif", "image", "article", "speech"}
 
 
 def clipboard_text() -> str:
@@ -499,6 +499,11 @@ class GrabApp(App):
                 yield Label("Chapter")
                 yield Select([], prompt="pick one to fill in the times", id="chapter")
 
+            with Horizontal(classes="row", id="g-shape"):
+                yield Label("Shape")
+                yield Toggle("vertical, for Shorts and TikTok", id="vertical")
+                yield Toggle("cut off the sides", id="vertical-crop")
+
             with Horizontal(classes="row", id="g-gif"):
                 yield Label("GIF")
                 yield Toggle("convert to GIF", id="gif")
@@ -662,6 +667,8 @@ class GrabApp(App):
                 argv.append(f"--clip={clip}")
             if self._chk("captions"):
                 argv.append("--captions")
+        if self._visible("shape") and (self._chk("vertical") or self._chk("vertical-crop")):
+            argv.append("--vertical-crop" if self._chk("vertical-crop") else "--vertical")
         if self._visible("gif") and self._chk("gif"):
             argv.append("--gif")
             if (fps := self._inp("gif-fps")):
@@ -733,6 +740,8 @@ class GrabApp(App):
                 parts.append(f"clip: {e}")
             if self._chk("captions"):
                 parts.append("captions")
+        if self._visible("shape") and (self._chk("vertical") or self._chk("vertical-crop")):
+            parts.append("vertical, sides cut off" if self._chk("vertical-crop") else "vertical")
         if self._visible("gif") and self._chk("gif"):
             parts.append("GIF")
         if self._visible("image") and (c := self._sel("convert")):
@@ -772,7 +781,7 @@ class GrabApp(App):
         if not single:
             wanted = wanted - {"clip"}
         if not self._may_have_video:
-            wanted = wanted - {"clip", "gif", "speech"}
+            wanted = wanted - {"clip", "shape", "gif", "speech"}
         self.query_one("#output").display = single
         for group in _ALL_GROUPS:
             self.query_one(f"#g-{group}").display = group in wanted

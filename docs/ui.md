@@ -5,7 +5,7 @@
 <img src="images/clip.gif" width="860" alt="The UI: a video link is pasted, a chapter is picked and played, and it is saved with captions">
 
 It is a form instead of flags. It reads a URL from the clipboard, detects the content type, and shows
-only the options that apply: size target, quality, and clip times for videos, GIF
+only the options that apply: size target, quality, clip times and vertical shape for videos, GIF
 settings, image format, archive/PDF for articles, and
 transcribe/summarize/Obsidian for anything with speech. Saved profiles appear
 as a dropdown.

@@ -15,12 +15,15 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 import httpx
 
 from grab import MediaInfo, log, vlog
 from grab.clip import ClipRange, cut, write_sidecar
+from grab.cobalt import needs_cobalt
+from grab.detect import knows_photos, knows_video
 from grab.image import IMAGE_EXTENSIONS
 from grab.playlist import HINT, linked_entries
 from grab.probe import probe
@@ -37,6 +40,10 @@ _INSTAGRAM_STORY_RE = re.compile(
     r"^https?://(?:www\.)?instagram\.com/stories/[^/?#]+",
     re.IGNORECASE,
 )
+
+
+class NotOneVideo(RuntimeError):
+    """The link does lead to video, but to a list, or to a stream that is still going."""
 
 
 def is_instagram_story(url: str) -> bool:
@@ -108,6 +115,8 @@ def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
     try:
         with cookies_for(url, cookies_from_browser) as cookie_args:
             result = subprocess.run([*cmd, *cookie_args, url], capture_output=True, text=True, timeout=30)
+        if expired_cookies(result.stderr or ""):
+            _say_login_expired(cookies_from_browser)
         info = json.loads(result.stdout) if result.returncode == 0 else None
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
@@ -117,6 +126,24 @@ def fetch_metadata(url: str, cookies_from_browser: str = "") -> dict | None:
     if len(entries) == 1 and entries[0].get("_type", "video") == "video":
         return entries[0]  # a post with one video
     return info
+
+
+# Links on the sites cobalt is for that always lead to one video, never to a
+# post that may have photos as well.
+_ONE_VIDEO_RE = re.compile(
+    r"^https?://(?:[\w-]+\.)*(?:tiktok\.com/@[^/]*/video/|instagram\.com/(?:[\w.]+/)?reels?/"
+    r"|facebook\.com/(?:watch|reel|[^/]+/videos)\b|fb\.watch/)", re.IGNORECASE)
+
+
+def _is_found(meta: dict | None) -> bool:
+    """Whether a lookup already has the addresses of the files of one video."""
+    if not meta or meta.get("entries"):
+        return False
+    return any(isinstance(f, dict) and f.get("url") and f.get("vcodec") != "none" for f in meta.get("formats") or [meta])
+
+
+def _is_only_video(url: str, meta: dict | None) -> bool:
+    return any(_ONE_VIDEO_RE.match(link) for link in (url, str((meta or {}).get("webpage_url") or "")))
 
 
 def _uploader(meta: dict | None) -> str:
@@ -328,6 +355,14 @@ def expired_cookies(stderr: str) -> bool:
     return "cookies are no longer valid" in stderr
 
 
+@cache
+def _say_login_expired(browser: str) -> None:
+    """Only once, although looking a video up and downloading it can both notice."""
+    log("warning: the site no longer accepts your saved login, so only public videos will work. "
+        f"To refresh it, log in with {browser or 'your browser'}, "
+        f"then run: grab cobalt cookies {browser or '<browser>'}")
+
+
 def download_ytdlp_playlist(
     url: str,
     output_dir: Path,
@@ -409,8 +444,8 @@ def _supplement_with_gallery_dl(url: str, output_dir: Path, cookies_file: str | 
     """
     invocation = _gallery_dl_invocation()
     if not invocation:
-        log("warning: gallery-dl not installed — story PHOTOS will be skipped.")
-        log("  install with: uv pip install gallery-dl    (or: uv sync --locked --inexact --extra stories)")
+        log("warning: gallery-dl is not installed, so the photos in stories will be skipped.")
+        log("  install with: uv sync --locked --inexact")
         return
 
     cmd = list(invocation) + [
@@ -484,7 +519,7 @@ def download_gallery_dl(
         raise RuntimeError(
             "yt-dlp found no video in this post, and gallery-dl (which fetches "
             "photos) is not installed.\n"
-            "  install with: uv pip install gallery-dl    (or: uv sync --locked --inexact --extra stories)"
+            "  install with: uv sync --locked --inexact"
         )
 
     cmd = list(invocation) + ["-D", str(output_dir), "--no-mtime"]
@@ -527,17 +562,24 @@ def download_ytdlp(
     cookies_from_browser: str = "",
     clip: ClipRange | None = None,
     several: bool = False,
+    found: dict | None = None,
+    name: str = "",
 ) -> Path | list[Path]:
     """Download via yt-dlp, only the given range if clip is set. Returns file path.
 
     several: the link is to a post with more than one video. Fetches them all
     and returns a list.
+    found: what fetch_metadata() said about the video, to save looking it up again.
+    name: what to call the file, instead of the title the site gives.
     """
-    out_template = str(output_dir / ("%(title).60s_%(playlist_index)02d.%(ext)s" if several else "%(title).60s.%(ext)s"))
+    stem = sanitize_filename(name, max_len=60).replace("%", "%%") if name else "%(title).60s"
+    out_template = str(output_dir).replace("%", "%%") + f"/{stem}{'_%(playlist_index)02d' if several else ''}.%(ext)s"
 
     # --no-playlist only picks the video in a link that names both a video and
     # a list. For a link to just a list it would still fetch everything.
     cmd = [*ytdlp_cmd(), "--no-playlist", "--write-info-json", "-o", out_template,
+           # Streams come in hundreds of small pieces; get a few at a time.
+           "--concurrent-fragments", "4",
            # A stream that is still going would be recorded until it ends.
            "--match-filters", "!is_live"]
     if not several:
@@ -555,6 +597,9 @@ def download_ytdlp(
         # video. A height<=1080 filter would drop those to 608x1080.
         quality = normalize_quality(quality)
         sort = [f"res:{quality}"] if quality != "max" else []
+        if found and needs_cobalt(url):
+            # Like cobalt, take the kind of video that plays everywhere.
+            sort = ["vcodec:h264", *(sort or ["res"])]
         if clip:
             # Clips are re-encoded in the container they arrive in, and x264
             # in mp4 is far faster than VP9 in webm.
@@ -568,8 +613,9 @@ def download_ytdlp(
 
     log(f"downloading {clip.label} via yt-dlp..." if clip else "downloading via yt-dlp...")
 
-    with cookies_for(url, cookies_from_browser) as cookie_args:
-        result = run_ytdlp([*cmd, *cookie_args, url])
+    with cookies_for(url, cookies_from_browser) as cookie_args, _saved_lookup(found) as source:
+        # If the addresses found earlier do not work, yt-dlp looks them up again.
+        result = run_ytdlp([*cmd, *cookie_args, *(source or [url])])
         if result.returncode and cookie_args and is_instagram_reel(url):
             # A stale Instagram session can break extraction of public Reels.
             log("retrying Instagram Reel without cookies...")
@@ -578,9 +624,7 @@ def download_ytdlp(
                 result = public
 
     if expired_cookies(result.stderr or ""):
-        log("warning: the site no longer accepts your saved login, so only public videos will work. "
-            f"To refresh it, log in with {cookies_from_browser or 'your browser'}, "
-            f"then run: grab cobalt cookies {cookies_from_browser or '<browser>'}")
+        _say_login_expired(cookies_from_browser)
 
     if result.returncode != 0:
         err = (result.stderr or "").strip()
@@ -601,11 +645,30 @@ def download_ytdlp(
     )
     if not files:
         if "does not pass filter" in (result.stdout or ""):
-            raise RuntimeError(_STILL_LIVE)
+            raise NotOneVideo(_STILL_LIVE)
         raise RuntimeError("yt-dlp produced no output file")
     for file in files:
         _slim_info_json(file.with_suffix(".info.json"))
     return sorted(files) if several else files[0]
+
+
+@contextmanager
+def _saved_lookup(found: dict | None) -> Iterator[list[str]]:
+    """The yt-dlp arguments to go on from an earlier lookup, or [] without one."""
+    if not found:
+        yield []
+        return
+    if found.get("extractor") == "generic":
+        # Asked for a web page, some sites send one instead of the video.
+        found = {**found, "http_headers": {**(found.get("http_headers") or {}), "Accept": "*/*"}}
+    # Private, as the addresses can belong to a login.
+    fd, path = tempfile.mkstemp(prefix="grab-lookup-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(found, f)
+        yield ["--load-info-json", path]
+    finally:
+        Path(path).unlink(missing_ok=True)
 
 
 _STILL_LIVE = "this stream is still live, and would be recorded until it ends. Try again when it is over."
@@ -647,15 +710,18 @@ def download(
     cookies_from_browser: str = "",
     clip: ClipRange | None = None,
     title: str = "",
+    only_video: bool = False,
 ) -> MediaInfo | list[MediaInfo]:
     """Download media and return its metadata.
 
     title names the files if the site does not.
+    only_video: the post is known to have one video and nothing else.
 
     With clip set, the result is just that range. yt-dlp fetches only the
     part it needs; anything else is downloaded whole and cut here.
 
-    Tries cobalt first (if api url provided), falls back to yt-dlp.
+    On the sites cobalt is for, it goes first where a post can have photos
+    that yt-dlp would leave out. It also goes first if an api url is given.
     Returns a list of MediaInfo for gallery/carousel posts.
     """
     if is_live_channel_url(url):
@@ -687,19 +753,23 @@ def download(
         paths = download_ytdlp_playlist(url, output_dir, cookies_from_browser)
         return _described(paths, uploader)
 
-    meta = fetch_metadata(url, cookies_from_browser)
+    photos = not audio_only and not clip and knows_photos(url)
+    meta = None if photos and not knows_video(url) else fetch_metadata(url, cookies_from_browser)
+    if photos and not _is_found(meta):
+        return _described(download_gallery_dl(url, output_dir, cookies_from_browser), "")
     if meta and meta.get("is_live"):
-        raise RuntimeError(_STILL_LIVE)
+        raise NotOneVideo(_STILL_LIVE)
     if meta and linked_entries(meta):
         count = meta.get("playlist_count") if len(meta["entries"]) > 1 else None
-        raise RuntimeError(f"this link is a list{f' of {count}' if count else ''}, not a single video. {HINT}")
+        raise NotOneVideo(f"this link is a list{f' of {count}' if count else ''}, not a single video. {HINT}")
     several = len((meta or {}).get("entries") or []) > 1
     uploader = _uploader(meta)
+    found = meta if _is_found(meta) else None
 
     # Auto-start cobalt for platforms that need it
     if not cobalt_api:
-        from grab.cobalt import needs_cobalt
-        if needs_cobalt(url):
+        direct = found and (only_video or _is_only_video(url, meta))
+        if needs_cobalt(url) and not direct:
             try:
                 from grab.cobalt import ensure_running
                 cobalt_api = ensure_running(cookies_from_browser)
@@ -731,10 +801,11 @@ def download(
         try:
             if several:
                 return _described(download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser,
-                                                 several=True), uploader)
+                                                 several=True, name=title), uploader)
             if clip:
                 try:
-                    path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser, clip=clip)
+                    path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser, clip=clip,
+                                          found=found, name=title)
                     needs_cut = False
                 except RuntimeError as e:
                     if _is_no_video_error(str(e)) or "could not authenticate" in str(e):
@@ -742,7 +813,8 @@ def download(
                     vlog(f"partial download failed: {e}")
                     log("could not fetch just that part, downloading the whole thing...")
             if path is None:
-                path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser)
+                path = download_ytdlp(url, output_dir, quality, audio_only, cookies_from_browser,
+                                      found=found, name=title)
         except RuntimeError as e:
             # Image posts have no video for yt-dlp to grab. Fall back to
             # gallery-dl, which returns the photo(s) as a gallery.

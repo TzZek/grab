@@ -1,7 +1,7 @@
 """Smart URL type detection for routing.
 
 Classifies URLs into: pdf, image, article, podcast, media.
-Uses fast pattern matching first, then HEAD request for ambiguous URLs.
+Uses fast pattern matching first, then looks at the page itself.
 
 Run directly: grab detect <url>
 """
@@ -68,17 +68,6 @@ def _strip_www(domain: str) -> str:
     return domain.removeprefix("www.")
 
 
-def _sniff_feed(url: str) -> bool:
-    """Fetch first 512 bytes to check if XML is an RSS/Atom feed."""
-    try:
-        resp = httpx.get(url, follow_redirects=True, timeout=10,
-                         headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-511"})
-        chunk = resp.text[:512].lower()
-        return "<rss" in chunk or "<feed" in chunk
-    except Exception:
-        return False
-
-
 def detect_from_url(url: str) -> str | None:
     """Classify URL by pattern matching alone. Returns None if ambiguous."""
     try:
@@ -121,48 +110,95 @@ def detect_from_url(url: str) -> str | None:
     return result
 
 
-def detect_from_head(url: str) -> str | None:
-    """Classify URL via HTTP HEAD request Content-Type."""
+def knows_video(url: str) -> bool:
+    """Whether yt-dlp was made to handle this address. Asks no website."""
     try:
-        resp = httpx.head(url, follow_redirects=True, timeout=10,
-                          headers={"User-Agent": "Mozilla/5.0"})
-        ct = resp.headers.get("content-type", "").lower()
+        from yt_dlp.extractor import gen_extractor_classes
+    except ImportError:
+        return False
+    return any(site.suitable(url) for site in gen_extractor_classes() if site.IE_NAME != "generic")
+
+
+# What gallery-dl calls the pages that hold one work, unlike those of a user or
+# a search, which can lead to thousands of files. "Gallery" can mean either.
+_PHOTO_PAGES = {"image", "album", "artwork", "work", "deviation"}
+_GALLERY_SITES = {"imgur", "behance", "flickr", "imgbox", "imagechest"}
+_TEXT_SITES = {"ao3"}
+
+
+def knows_photos(url: str) -> bool:
+    """Whether gallery-dl was made to handle this address, and it is one work. Asks no website."""
+    try:
+        from gallery_dl import extractor
+    except ImportError:
+        return False
+    found = extractor.find(url)
+    if not found or found.category in _TEXT_SITES:
+        return False
+    return found.subcategory in _PHOTO_PAGES or (found.subcategory == "gallery" and found.category in _GALLERY_SITES)
+
+
+_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+_OG_TYPE_RE = re.compile(r"""<meta\b(?=[^>]*\bproperty=["']?og:type\b)[^>]*\bcontent=["']?([\w.]+)""", re.IGNORECASE)
+# How news sites and blogs write the address of a story.
+_STORY_RE = re.compile(r"^(?!.*/videos?/).*(?:/(?:19|20)\d\d/\d\d?/|/articles?/|/story/)", re.IGNORECASE)
+
+
+def _kind_of_page(url: str, html: str) -> str:
+    """Whether a web page is there to be read, or for its video or photos.
+
+    Many news sites are known to yt-dlp for the videos in their stories, so
+    being known is not enough.
+    """
+    m = _OG_TYPE_RE.search(html)
+    says = m[1].lower() if m else ""
+    if says.startswith("video"):
+        return MEDIA
+    if says == "article" or _STORY_RE.search(urlparse(url).path):
+        return ARTICLE
+    return MEDIA if knows_video(url) or knows_photos(url) else ARTICLE
+
+
+def detect_from_page(url: str) -> str | None:
+    """Classify a URL by what the server sends, reading no more of it than needed."""
+    try:
+        with httpx.stream("GET", url, follow_redirects=True, timeout=10, headers=_HEADERS) as resp:
+            ct = resp.headers.get("content-type", "").lower()
+            head = b""
+            if "html" in ct or "xml" in ct or not ct:
+                for chunk in resp.iter_bytes():
+                    head += chunk
+                    if b"</head>" in head or len(head) > 500_000:
+                        break
     except httpx.TimeoutException:
-        vlog("HEAD request timed out")
+        vlog("the page did not answer in time")
         return None
-    except Exception as e:
-        vlog(f"HEAD request failed: {e}")
+    except Exception as e:  # noqa: BLE001 - any failure means "cannot tell"
+        vlog(f"could not look at the page: {e}")
         return None
 
-    vlog(f"HEAD content-type: {ct}")
-
+    vlog(f"content-type: {ct}")
     if "application/pdf" in ct:
         return PDF
     if ct.startswith("image/"):
         return IMAGE
-    if ct.startswith("audio/"):
+    if ct.startswith(("audio/", "video/")):
         return MEDIA
-    if ct.startswith("video/"):
-        return MEDIA
+    text = head.decode("utf-8", errors="ignore")
     if "rss+xml" in ct or "atom+xml" in ct:
         return PODCAST
-    if "xml" in ct:
-        # Could be RSS/Atom served as generic XML — check the body
-        if _sniff_feed(url):
-            return PODCAST
-    # text/html, text/plain, etc.
-    return ARTICLE
+    if "xml" in ct and "html" not in ct and re.search(r"<(rss|feed)\b", text[:2000], re.IGNORECASE):
+        return PODCAST
+    return _kind_of_page(url, text)
 
 
 def detect(url: str) -> str:
-    """Detect content type for a URL. Returns: pdf, article, podcast, or media."""
-    result = detect_from_url(url)
+    """Detect content type for a URL. Returns: pdf, image, article, podcast, or media."""
+    result = detect_from_url(url) or detect_from_page(url)
     if result:
         return result
-    result = detect_from_head(url)
-    if result:
-        return result
-    # Network failed and no pattern match — can't determine type
+    # Network failed and no pattern match, so there is no way to tell.
     raise DetectionError(f"Could not determine content type for {url}")
 
 

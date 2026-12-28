@@ -204,7 +204,6 @@ class Articles(ServerCase):
     def test_refusal_is_reported_when_nothing_helps(self):
         self.routes["/a"] = (403, {"content-type": "text/html"}, b"<html>login</html>")
         with patch.object(article, "_get_browser_cookies", return_value={}), \
-             patch.object(article, "_fetch_google_cache", return_value=None), \
              patch("trafilatura.fetch_url", return_value=None), self.assertRaises(httpx.HTTPStatusError):
             article.process_article(f"{self.base}/a", self.dir, "brave")
         self.assertEqual(list(self.dir.iterdir()), [])

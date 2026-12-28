@@ -37,23 +37,30 @@ def split_segments(segments: list[dict], max_chars: int) -> list[dict]:
     return out
 
 
-def burn(video: Path, segments: list[dict]) -> Path:
-    """Render segments onto the video, replacing it. Returns the new path."""
+def burn(video: Path, segments: list[dict], style: str = "") -> Path:
+    """Render segments onto the video, replacing it. Returns the new path.
+
+    style: also make it vertical, in the same step, so it is only encoded once.
+    """
+    from grab import vertical
     from grab.transcribe import _write_srt
     info = probe(video)
-    width, height = info.width or 1920, info.height or 1080
+    width, height = (vertical.WIDTH, vertical.HEIGHT) if style else (info.width or 1920, info.height or 1080)
+    reshape = f"{vertical.filters(style)}," if style else ""
     lines = split_segments(segments, 42 if width >= height else 26)
     # Text is 5.5% of the shorter side, in the renderer's units, where the
     # picture is always 288 tall.
     size = round(288 * 0.055 * min(width, height) / height, 1)
-    style = f"Fontsize={size},Bold=1,Outline={size / 12:.1f},Shadow=0,MarginV={24 if width >= height else 40}"
+    # The apps for vertical video cover the lowest fifth with their own text.
+    margin = 62 if style else 24 if width >= height else 40
+    look = f"Fontsize={size},Bold=1,Outline={size / 12:.1f},Shadow=0,MarginV={margin}"
     log("adding captions...")
     output = video.with_name(f"{video.stem}.mp4")
     with tempfile.TemporaryDirectory(prefix="grab_caps_") as tmp:
         # A fixed name in the working directory avoids filter path escaping.
         _write_srt(lines, Path(tmp) / "captions.srt")
         part = Path(tmp) / "out.mp4"
-        run_ffmpeg(["-i", str(video.resolve()), "-vf", f"subtitles=captions.srt:force_style='{style}'",
+        run_ffmpeg(["-i", str(video.resolve()), "-vf", f"{reshape}subtitles=captions.srt:force_style='{look}'",
                     "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", str(part)],
                    "adding captions", info.duration_seconds, cwd=Path(tmp))

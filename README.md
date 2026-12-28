@@ -3,13 +3,13 @@
 </h1>
 
 **grab is a free command-line program for Linux. It downloads from YouTube, X, Instagram, TikTok and
-21 more sites, and gets the file ready to use.** Everything runs on your own computer: no sign-up, no API
+over 1,000 more sites, and gets the file ready to use.** Everything runs on your own computer: no sign-up, no API
 key, no tracking.
 
 Already use yt-dlp? grab downloads with it too, then does the next step for you: shrink, cut,
 caption, or write it up.
 
-**[What it can do](#what-it-can-do)** · **[Install](#install)** · **[Sites](#works-with-25-sites)** · **[Docs](#docs)**
+**[What it can do](#what-it-can-do)** · **[Install](#install)** · **[Sites](#works-with-over-1000-sites)** · **[Docs](#docs)**
 
 [![tests](https://github.com/TzZek/grab/actions/workflows/tests.yml/badge.svg)](https://github.com/TzZek/grab/actions/workflows/tests.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
@@ -96,7 +96,8 @@ Add as many as you like. This is a captioned clip that fits on Discord:
 grab "LINK" --clip 0:24-0:44 --captions -p discord
 ```
 
-There is more: `-a` keeps only the sound, `--gif` makes a GIF, and `-q max` gets the best quality.
+There is more: `--vertical` makes it fit Shorts, TikTok and Reels, `-a` keeps only the sound,
+`--gif` makes a GIF, and `-q max` gets the best quality.
 [See everything](docs/downloading.md)
 
 ## Or fill in a form
@@ -137,19 +138,20 @@ grab doctor
 
 "Command not found"? Run `uv tool update-shell` and open a new terminal.
 
-**Only if you need it:** Docker for Instagram, X and TikTok. Chromium, Chrome or Brave for pictures
+**Only if you need it:** Docker for Instagram and X posts with photos. Chromium, Chrome or Brave for pictures
 of posts. Ollama for notes. Until you add them, `grab doctor` shows a warning, and everything else works.
 
 [How to update](docs/new-machine.md#updating)
 
-## Works with 25 sites
+## Works with over 1,000 sites
 
 <img src="docs/images/sites.png" width="860" alt="YouTube, X, Instagram, TikTok, Reddit, Facebook, Twitch, Bluesky, Pinterest, Snapchat, SoundCloud, Bandcamp, Vimeo, Kick, Tumblr, Dailymotion, Rumble, Bilibili, Loom, VK, OK.ru, Xiaohongshu, Newgrounds, Rutube and Streamable">
 
-Podcasts, web articles, PDFs and direct links to files work too.
+These are the main ones. For the rest, just try the link: grab gets the video or photos if it can, and
+the text if the page is an article. Podcasts, PDFs and direct links to files work too.
 
-For Instagram, X and TikTok, grab starts a second downloader, [cobalt](docs/cobalt.md), in Docker on
-your own computer. For posts that only open when you are logged in,
+For posts with photos on Instagram and X, grab starts a second downloader, [cobalt](docs/cobalt.md),
+in Docker on your own computer. For posts that only open when you are logged in,
 [grab can use your browser's login](docs/cobalt.md#logins).
 
 ## Docs

@@ -1,8 +1,7 @@
 """Web article extraction using trafilatura.
 
 Downloads HTML and extracts clean text + metadata from web articles,
-blog posts, and news pages. Handles paywalls via browser cookies
-and Google cache fallback.
+blog posts, and news pages. Handles paywalls via browser cookies.
 
 Run directly: grab article <url>
 """
@@ -87,19 +86,6 @@ def _get_browser_cookies(browser: str, domain: str) -> dict[str, str]:
         pairs = _extract_cookies_chromium(db_path, domains, browser)
 
     return {name: value for name, value in pairs}
-
-
-def _fetch_google_cache(url: str) -> str | None:
-    """Try fetching article from Google's webcache."""
-    cache_url = f"https://webcache.googleusercontent.com/search?q=cache:{url}"
-    try:
-        resp = httpx.get(cache_url, follow_redirects=True, timeout=15, headers=_HEADERS)
-        if resp.status_code == 200 and len(resp.text) > 1000:
-            log("using google cache")
-            return resp.text
-    except Exception as e:
-        vlog(f"google cache failed: {e}")
-    return None
 
 
 def fetch_html(url: str, cookies: dict[str, str] | None = None) -> str:
@@ -188,12 +174,12 @@ def extract_article(html: str, url: str = "") -> ArticleInfo:
 
 
 def process_article(url: str, output_dir: Path,
-                    cookies_from_browser: str = "") -> ArticleInfo:
+                    cookies_from_browser: str = "", min_chars: int = 0) -> ArticleInfo:
     """Fetch and extract an article from a URL.
 
-    If the initial extraction looks truncated (paywall), tries:
-    1. Re-fetch with browser cookies (if cookies_from_browser is set)
-    2. Google webcache fallback
+    If that looks truncated (paywall), fetches it again with the browser's
+    cookies, if cookies_from_browser is set. min_chars: fail if there is less
+    text than this.
     """
     domain = urlparse(url).netloc.lower()
 
@@ -231,24 +217,13 @@ def process_article(url: str, output_dir: Path,
                 except Exception as e:
                     log(f"cookie retry failed: {e}")
 
-        # Still short? Try Google cache
-        if len(info.text) < MIN_ARTICLE_CHARS:
-            vlog("trying google cache")
-            cached = _fetch_google_cache(url)
-            if cached:
-                try:
-                    info3 = extract_article(cached, url=url)
-                    if len(info3.text) > len(info.text):
-                        log(f"cache helped: {len(info.text)} → {len(info3.text)} chars")
-                        info = info3
-                except Exception as e:
-                    vlog(f"cache extraction failed: {e}")
-
         if len(info.text) < MIN_ARTICLE_CHARS:
             log("warning: article may be paywalled. try: grab config set cookies_from_browser <browser>")
         if not info.text and first_error:
             raise first_error
 
+    if len(info.text) < min_chars:
+        raise RuntimeError("there is almost no text on this page")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Save extracted text

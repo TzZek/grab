@@ -30,6 +30,13 @@ class Clip(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.build_argv()[:2], ["--clip=0-0:30", "--captions"])
             self.assertIn("only 0m00s-0m30s, captions", app.selected_summary())
+            app.query_one("#vertical").value = True
+            await pilot.pause()
+            self.assertIn("--vertical", app.build_argv())
+            app.query_one("#vertical-crop").value = True
+            await pilot.pause()
+            self.assertEqual(app.build_argv()[2], "--vertical-crop")
+            self.assertIn("vertical, sides cut off", app.selected_summary())
 
     async def test_bad_range_is_explained_and_not_run(self):
         app = GrabApp(url="https://youtube.com/watch?v=a", config={"auto_preview": "false"})
