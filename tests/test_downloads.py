@@ -64,9 +64,9 @@ class Pdf(ServerCase):
 
 
 class Cobalt(ServerCase):
-    def fetch(self, data):
+    def fetch(self, data, **more):
         with patch("grab.download.httpx.post", return_value=httpx.Response(200, json=data)):
-            return download_cobalt(TWEET, self.base, self.dir)
+            return download_cobalt(TWEET, self.base, self.dir, **more)
 
     def test_error_and_empty_responses_fall_back(self):
         self.routes["/e"] = (500, {"content-type": "text/plain"}, b"internal error")
@@ -80,6 +80,12 @@ class Cobalt(ServerCase):
         self.routes["/t"] = (200, {"content-type": "video/mp4",
                                    "content-disposition": 'attachment; filename="Dr. Smith v1.5 talk.mp4"'}, b"x")
         self.assertEqual(self.fetch({"status": "tunnel", "url": f"{self.base}/t"}).name, "Dr. Smith v1.5 talk.mp4")
+
+    def test_a_number_is_not_a_title(self):
+        self.routes["/t"] = (200, {"content-type": "image/jpeg", "content-disposition": 'attachment; filename="twitter_21379.jpg"'}, b"x")
+        photo = {"status": "tunnel", "url": f"{self.base}/t"}
+        self.assertEqual(self.fetch(photo, title="What it says").name, "What it says.jpg")
+        self.assertEqual(self.fetch(photo).name, "twitter_21379.jpg")
 
     def test_picker_skips_broken_items(self):
         self.routes["/ok"] = (200, {"content-type": "image/jpeg"}, b"x")

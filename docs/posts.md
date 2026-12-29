@@ -14,16 +14,27 @@ grab "https://x.com/name/status/123" --post-gif --clip 0:05-0:09   # that part o
 grab "https://x.com/name/status/123" --post --post-media    # also the video or photos themselves
 grab "https://x.com/name/status/123" --post --post-theme dark
 grab "https://x.com/name/status/123" --post --post-theme omarchy   # colors of your current Omarchy theme
+grab "https://x.com/name/status/123" --hide-name            # without the name, @name and profile picture
+grab "https://x.com/name/status/123" --hide-stats           # without likes, reposts, views and date
+grab "https://x.com/name/status/123" --hide-name --hide-stats      # only the words and the photo
 grab post "https://x.com/name/status/123"                   # text and full links as JSON
 ```
+
+<img src="images/clean-post.png" width="860" alt="The same post twice: complete, and with only its words and photo">
+
+`--hide-name` also leaves out who is quoted, answered or reposted, the X logo, and the name in the
+file name. A name inside the text stays, and so does the one in the file name of a video or photo that
+`--post-media` saves.
 
 <img src="images/themes.png" width="860" alt="The same post in six looks: Light, Dark, Tokyo Night, Gruvbox, Rose Pine and Everforest">
 
 In the UI these are the "Post" rows, which appear for links to X posts. "Dark mode"
 gives the picture and the GIF a dark look, and "Omarchy theme" the colors of the theme
 your desktop has at that moment (only offered on [Omarchy](https://omarchy.org)). The
+"Hide" row leaves out the name, or the likes, shares and date. The
 preview follows along when you switch themes. Tick "preview" to see the picture first, exactly as it will be saved. It is redrawn when you
-change the look, and a click opens it in full size. To always start with the preview
+change the look, and a click opens it in full size. "Picture" has to be ticked to save it, which happens by
+itself when you choose a look. Without it you get only the video or photos. To always start with the preview
 on: `grab config set post_preview true`. If the post has a video, its start
 and end are next to it, and `ctrl+g` plays it. The GIF is only offered then. A post with nothing but text is saved as a
 picture without any flag.

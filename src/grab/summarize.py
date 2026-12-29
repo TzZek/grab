@@ -32,6 +32,9 @@ Rules:
 - Use "## Details" for supporting facts, names, numbers, examples
   - Be thorough — capture all significant points, not just the headline
 - Use "## Resources" if any tools, links, books, or people are mentioned worth following up on
+- The transcript is made by speech recognition and does not say who is speaking. Work that out from the context
+  - A question, rumor, report or letter that an interviewer brings up is not a claim by the guest: say who it comes from
+  - Leave out words and abbreviations that make no sense, they were probably misheard
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms
@@ -87,6 +90,9 @@ Rules:
   - Note any disagreements, nuances, or caveats mentioned
 - Use "## Quotes" for notable or memorable quotes from speakers (with attribution if possible)
 - Use "## Resources" if any tools, books, links, or people are mentioned
+- The transcript is made by speech recognition and does not say who is speaking. Work that out from the context
+  - A question, rumor, report or letter that an interviewer brings up is not a claim by the guest: say who it comes from
+  - Leave out words and abbreviations that make no sense, they were probably misheard
 - Do NOT repeat information across sections
 - Do NOT include a heading for the note title (it's handled externally)
 - Use markdown formatting: **bold** for emphasis, `code` for technical terms

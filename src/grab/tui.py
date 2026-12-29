@@ -432,6 +432,9 @@ class GrabApp(App):
         self._quit_asked = False
         self._drawings = Drawings()
         self._desktop = omarchy.current()  # the colors of the desktop, None without Omarchy
+        # The look of a post without anyone choosing one.
+        usual = self._config.get("post_theme")
+        self._usual_theme = usual if usual == "dark" or usual == omarchy.NAME and self._desktop else "light"
         self._may_have_video = True  # False once a post turned out to have none
 
     def format_title(self, title: str, sub_title: str) -> Content:
@@ -469,6 +472,11 @@ class GrabApp(App):
                              value=self._config.get("post_theme") == omarchy.NAME and self._desktop is not None)
                 yield Toggle("full links", id="full-links")
                 yield Toggle("save media", id="post-media")
+
+            with Horizontal(classes="row", id="g-post-hide"):
+                yield Label("Hide")
+                yield Toggle("name and @", id="hide-name")
+                yield Toggle("likes, shares and date", id="hide-stats")
 
             with Horizontal(classes="row", id="g-size"):
                 yield Label("Size")
@@ -639,6 +647,7 @@ class GrabApp(App):
         if self._chk_post("post"):
             if self._chk("full-links"):
                 argv.append("--full-links")
+            argv += [f"--{wid}" for wid in ("hide-name", "hide-stats") if self._chk(wid)]
             if self._chk("post-media"):
                 argv.append("--post-media")
             if self._post_theme() != (self._config.get("post_theme") or "light"):
@@ -708,11 +717,16 @@ class GrabApp(App):
             parts.append(f"profile {p}")
         if self._chk_post("post"):
             parts.append({"dark": "dark ", omarchy.NAME: "Omarchy themed "}.get(self._post_theme(), "") + "picture of the post"
-                         + (" with full links" if self._chk("full-links") else ""))
+                         + (" with full links" if self._chk("full-links") else "")
+                         + {(True, True): " without name, likes and date", (True, False): " without the name",
+                            (False, True): " without likes and date"}.get((self._chk("hide-name"), self._chk("hide-stats")), ""))
             if self._chk_post("post-gif"):
                 parts.append("GIF of the clip" if self._clip_text() else f"GIF of {self._inp('post-seconds') or 3} s")
             if self._chk("post-media"):
                 parts.append("its video/photos")
+        elif (self._visible("post") and not self._is_only_text()
+              and not any(self._chk(wid) for wid in ("transcribe", "summarize", "vault"))):
+            parts.append("only the video or photos of the post, without its text")
         if self._visible("size"):
             preset = self._sel("preset")
             if preset == CUSTOM:
@@ -788,12 +802,20 @@ class GrabApp(App):
         self.query_one("#g-post").display = bool(url) and all(map(post_id, links or [url]))
         self._show_post_options()
 
+    def _is_only_text(self) -> bool:
+        """Whether the link was looked up and leads to a post without video or photos."""
+        task = self._lookup[1] if self._lookup else None
+        found = task.result().post if task and task.done() and not task.cancelled() and not task.exception() else None
+        return found is not None and not found.media
+
     def _show_post_options(self) -> None:
         for wid in ("#post-gif", "#post-seconds", "#post-seconds-label"):
             self.query_one(wid).display = self._may_have_video
-        self.query_one("#g-post-look").display = (
-            self._visible("post") and (self._chk("post") or self._chk("post-preview")))
+        for wid in ("#g-post-look", "#g-post-hide"):
+            self.query_one(wid).display = self._visible("post") and (self._chk("post") or self._chk("post-preview"))
         self.query_one("#post-media").display = self._chk("post")  # says nothing about the look
+        self.query_one("#frame-post", Card).border_title = \
+            "the post" if self._chk("post") or self._is_only_text() else 'only a preview: tick "picture" to save it'
         self._stripe_rows()
 
     def _stripe_rows(self) -> None:
@@ -878,12 +900,18 @@ class GrabApp(App):
             self._close_frames()
 
     @on(Toggle.Changed, "#full-links")
+    @on(Toggle.Changed, "#hide-name")
+    @on(Toggle.Changed, "#hide-stats")
     @on(Toggle.Changed, "#post-dark")
     @on(Toggle.Changed, "#post-omarchy")
     def _post_look_changed(self, event: Toggle.Changed) -> None:
         other = {"post-dark": "#post-omarchy", "post-omarchy": "#post-dark"}.get(event.toggle.id or "")
         if other and event.value:
             self.query_one(other, Toggle).value = False  # one look at a time
+        # Choosing how the picture looks means wanting it. Without this, what
+        # is on the screen would not be what gets saved.
+        if (self._post_theme() != self._usual_theme) if other else event.value:
+            self.query_one("#post", Toggle).value = True
         if self.query_one("#frame-post").display:
             self._show_card()
 
@@ -1084,14 +1112,15 @@ class GrabApp(App):
         if not source or not source.post or not self._frames_open or not card.display:
             return
         theme = self._post_theme()
-        look = (self._desktop or "light" if theme == omarchy.NAME else theme, self._chk("full-links"))
+        look = (self._desktop or "light" if theme == omarchy.NAME else theme,
+                *map(self._chk, ("full-links", "hide-name", "hide-stats")))
         await self._after_layout()
         box = card.box
         if box.cols < 1 or box.rows < 1 or card.shown == (source.post, look, box):
             return
         if not card._lines:
             card.say("drawing the post...")
-        card.border_title, card.border_subtitle = "the post", "click: full size"
+        card.border_subtitle = "click: full size"
         try:
             card.file = await asyncio.to_thread(self._drawings.get, source.post, *look)
             await card.show(await preview.still(preview.Source(str(card.file)), 0, box), box, (source.post, look, box))

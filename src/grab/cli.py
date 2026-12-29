@@ -95,6 +95,7 @@ Examples:
   grab <web page> --video               the video on a page that is mainly text
   grab <x post> --post                  a picture of a post on X, with its photos
   grab <x post> --post-gif              also a GIF in which the post's video plays
+  grab <x post> --hide-name --hide-stats   only its text and photos
   grab <playlist> --items 1-3,7         some videos of a playlist (or: --items all)
 
 Subcommands (each runs standalone, see --help for each):
@@ -164,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Length of that GIF (default: 3)")
     p.add_argument("--full-links", action="store_true",
                    help="Write out the links in the picture of a post, where X cuts them off")
+    p.add_argument("--hide-name", action="store_true",
+                   help="Leave the name, @name and profile picture out of the picture of a post")
+    p.add_argument("--hide-stats", action="store_true",
+                   help="Leave out the likes, reposts, views and date")
     p.add_argument("--post-theme", choices=THEMES, help="Look of the picture; omarchy takes the colors of your current Omarchy theme (default: light)")
     p.add_argument("--post-media", action="store_true", help="With --post, also save the video or photos themselves")
     p.add_argument("--again", action="store_true", help="Download even if an earlier run already saved the same thing")
@@ -731,17 +736,37 @@ def run_single(url: str, args: argparse.Namespace, config: dict) -> None:
             except Exception as no_text:  # noqa: BLE001 - the first problem says more
                 grab.vlog(str(no_text))
                 raise e from None
+        if subfolder == "videos" and all(i.media_type in ("image", "gif")
+                                         for i in (result if isinstance(result, list) else [result])):
+            out_dir = get_output_dir(args.dir, config, "images")  # a post with nothing but photos
+        if post and not isinstance(result, list):
+            _add_text_of_post(Path(result.path).with_suffix(".info.json"), post)
         _finish_media(result, url, out_dir, args, config, clip=clip,
                       on_saved=lambda files: history.add(url, options, files))
 
 
 def _wants_post(args: argparse.Namespace) -> bool:
-    return args.post or args.post_gif or args.full_links
+    return args.post or args.post_gif or args.full_links or args.hide_name or args.hide_stats
 
 
 def _wants_media_of_post(args: argparse.Namespace) -> bool:
     return any((args.post_media, args.transcribe, args.summarize, args.vault, args.gif, args.audio_only, args.captions,
                 _vertical_style(args)))
+
+
+def _add_text_of_post(sidecar: Path, post: Post) -> None:
+    """Give the notes all of a post's text. yt-dlp only has the beginning of a long one."""
+    import json
+
+    from grab.post import chapters
+    try:
+        meta = json.loads(sidecar.read_text())
+    except (OSError, ValueError):
+        return
+    meta["description"] = post.text
+    if not meta.get("clip"):  # its times are those of the whole video
+        meta["chapters"] = chapters(post.text)
+    sidecar.write_text(json.dumps(meta, ensure_ascii=False))
 
 
 def _vertical_style(args: argparse.Namespace) -> str:
@@ -800,7 +825,8 @@ def run_post(url: str, args: argparse.Namespace, config: dict, post: Post | None
 
     out_dir = get_output_dir(args.dir, config, "posts")
     preset = None if args.no_compress else args.preset or config.get("default_preset") or None
-    options = {"post": [theme, args.full_links], "gif": [clip.start, seconds, args.gif_fps] if has_gif else None,
+    hidden = [flag for flag in ("hide_name", "hide_stats") if getattr(args, flag)]
+    options = {"post": [theme, args.full_links, *hidden], "gif": [clip.start, seconds, args.gif_fps] if has_gif else None,
                "preset": str(preset).lower() if preset else None,
                "to": str(Path(args.output).absolute() if args.output else out_dir.absolute())}
     files = [] if args.again else history.find(url, options)
@@ -808,6 +834,7 @@ def run_post(url: str, args: argparse.Namespace, config: dict, post: Post | None
         log("already have this picture, not making it again (--again does)")
     else:
         files = _draw_post(draw, post, url, out_dir, args, config, has_gif, theme=theme, full_links=args.full_links,
+                           hide_name=args.hide_name, hide_stats=args.hide_stats,
                            start=clip.start, seconds=seconds, fps=args.gif_fps,
                            max_bytes=resolve_preset(preset).max_bytes if preset else None)
         history.add(url, options, files)
@@ -822,15 +849,18 @@ def run_post(url: str, args: argparse.Namespace, config: dict, post: Post | None
 def _draw_post(draw: Callable, post: Post, url: str, out_dir: Path, args: argparse.Namespace, config: dict,
                has_gif: bool, **look) -> list[Path]:
     output = Path(args.output) if args.output else None
+    author = post.handle
+    if args.hide_name:  # whoever gets the file sees what it is called
+        author, url = "", f"https://x.com/i/status/{post.id}"
     with temp_dir() as tmp:
-        picture = tmp / f"{sanitize_filename(post.title, fallback=post.handle)}.png"
+        picture = tmp / f"{sanitize_filename(post.title, fallback=author or 'post')}.png"
         gif = picture.with_suffix(".gif") if has_gif else None
         draw(post, picture, gif, **look)
         named = output.with_suffix(".png") if output else None
-        final = process_media(probe(picture), url, picture, out_dir, args, config, username=post.handle,
+        final = process_media(probe(picture), url, picture, out_dir, args, config, username=author,
                               output=named, stem_suffix="_post")
         if final is None:
-            final = named or make_output_path(url, picture, out_dir, config, username=post.handle, stem_suffix="_post")
+            final = named or make_output_path(url, picture, out_dir, config, username=author, stem_suffix="_post")
             copy_file(picture, final)
         if not gif:
             return [final]

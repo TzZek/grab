@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,6 +66,13 @@ class Reading(unittest.TestCase):
             "text": "The beginning, and &amp; the rest https://t.co/z",
             "entity_set": {"urls": [link("z", "e.com", "https://e.com/")]}}}}))
         self.assertEqual(found.text, "The beginning, and &amp; the rest https://e.com/")
+
+    def test_the_chapters_listed_under_a_video(self):
+        self.assertEqual(post.chapters("My talk:\n\n0:00 Hello\n(2:13) - Second, at 5:00\n\u2022 1:02:03 \u2013 \"End\""), [
+            {"start_time": 0, "title": "Hello"}, {"start_time": 133, "title": "Second, at 5:00"},
+            {"start_time": 3723, "title": '"End"'}])
+        for text in ("10:30 doors open\n11:00 talk", "9:00 a\n8:00 b\n10:00 c", "we meet at\n10:30", ""):
+            self.assertEqual(post.chapters(text), [], text)
 
     def test_quotes_and_reposts(self):
         inner = {"result": described("the original", "22", "bob")}
@@ -137,6 +145,21 @@ class Page(unittest.TestCase):
         found = parse(described("https://t.co/a", legacy={"entities": {"urls": [link("a", "e.com/lo\u2026", "https://e.com/long")]}}))
         self.assertIn("e.com/lo\u2026", postcard.page(found, {}))
         self.assertIn("https://e.com/long", postcard.page(found, {}, full_links=True))
+
+    def test_the_name_and_the_numbers_can_be_left_out(self):
+        quote = {"quoted_status_result": {"result": described("quoted words", "9", "bob")}}
+        found = replace(parse(described("my words", legacy={"in_reply_to_screen_name": "cat"}, **quote)), reposted_by="Dan")
+
+        def shown(**look):
+            html = postcard.page(found, {}, **look).split("<body>")[1]
+            self.assertIn("my words", html)
+            self.assertIn("quoted words", html)
+            return [word in html for word in ("Ann", "@ann", "@bob", "@cat", "Dan", "avatar", "logo")], \
+                [word in html for word in ("2025", "Views", 'class="counts"')]
+        self.assertEqual(shown(), ([True] * 7, [True] * 3))
+        self.assertEqual(shown(hide_name=True), ([False] * 7, [True] * 3))
+        self.assertEqual(shown(hide_stats=True), ([True] * 7, [False] * 3))
+        self.assertEqual(shown(hide_name=True, hide_stats=True), ([False] * 7, [False] * 3))
 
     def test_pictures_only_come_from_x(self):
         self.assertTrue(postcard._from_x("https://pbs.twimg.com/a.jpg"))
@@ -282,6 +305,22 @@ class Command(TempDirCase):
         self.assertEqual(download.call_args.kwargs["title"], "my title")
         self.assertEqual(self.drawn, [])
 
+    def test_the_notes_get_all_of_a_long_post(self):
+        text = "The talk\n0:00 One\n0:01 Two\n0:02 Three"
+        self._post("The talk", note_tweet={"note_tweet_results": {"result": {"text": text}}},
+                   legacy={"extended_entities": {"media": [media("video", files=["https://video.twimg.com/a.mp4"])]}})
+        for flags, times in ((), [0, 1, 2]), (("--clip", "0-1"), None):
+            source = self.dir / "in" / "talk.mp4"
+            source.parent.mkdir(exist_ok=True)
+            ffmpeg("-f", "lavfi", "-i", "testsrc=s=160x90:d=1", source)
+            known = {"title": "Ann - The t...", "description": "The t...", **({"clip": {"start": 0, "end": 1}} if flags else {})}
+            source.with_suffix(".info.json").write_text(json.dumps(known))
+            with patch("grab.cli.download", return_value=probe(source)):
+                result, _ = run(URL, self.dir / "out", "--again", *flags)
+            saved = json.loads(Path(result["path"]).with_suffix(".info.json").read_text())
+            self.assertEqual(saved["description"], text)
+            self.assertEqual("chapters" in saved and [c["start_time"] for c in saved["chapters"]] or None, times)
+
     def test_a_link_to_a_known_video_site_still_works(self):
         self._post("https://t.co/a", legacy={"entities": {"urls": [link("a", "youtu.be/x", "https://youtu.be/x")]}})
         with patch("grab.cli.download", side_effect=RuntimeError("stop here")), self.assertRaisesRegex(RuntimeError, "stop here"):
@@ -293,6 +332,19 @@ class Command(TempDirCase):
         self.assertNotIn("gif_path", result)
         self.assertIn("no video", log)
         self.assertEqual((self.drawn[0][0], self.drawn[0][1]["theme"], self.drawn[0][1]["full_links"]), (False, "dark", True))
+
+    def test_a_hidden_name_is_not_in_the_file_name_either(self):
+        for text, named in (("my words", "x_my-words_"), ("", "x_post_")):
+            with patch("grab.post.fetch", return_value=parse(described(text))):
+                result, _ = run(URL, self.dir, "--hide-name", "--again")
+            self.assertRegex(Path(result["path"]).name, rf"^{named}\d+_post\.png$")
+        self._post("my words")
+        both, _ = run(URL, self.dir, "--hide-name", "--hide-stats")
+        plain, _ = run(URL, self.dir, "--post")
+        self.assertEqual([(look["hide_name"], look["hide_stats"]) for _, look in self.drawn],
+                         [(True, False), (True, False), (True, True), (False, False)])
+        self.assertNotEqual(both["path"], plain["path"])
+        self.assertIn("_ann_", plain["path"])
 
     def test_the_omarchy_theme_is_looked_up_when_saving(self):
         self._post()
@@ -328,6 +380,7 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
                 await until(pilot, lambda: app.query_one("#g-post-look").display)
                 app.query_one("#post-seconds").value = "5"
                 app.query_one("#full-links", Toggle).value = True
+                await pilot.pause()
                 self.assertEqual(app.build_argv(), ["--post-gif", "--post-gif-seconds", "5", "--full-links", URL])
                 self.assertIn("GIF of 5 s", app.selected_summary())
                 app.query_one("#post", Toggle).value = False
@@ -349,6 +402,7 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(look.display)
                     app.query_one("#post-preview", Toggle).value = True
                     await until(pilot, lambda: look.display)  # the preview has a look too
+                    self.assertFalse(app.query_one("#post", Toggle).value)  # nobody chose this look
                     app.query_one("#post", Toggle).value = True
                     self.assertEqual((dark.value, app.build_argv()), (default == "dark", ["--post", URL]))
                     dark.value = not dark.value
@@ -360,7 +414,7 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
         magick("-size", "40x60", "xc:white", picture)
         with patch("grab.tui.clipboard_text", return_value=""), patch("grab.omarchy.current", return_value=theme) as current, \
                 patch("grab.preview.fetch", return_value=parse(described())), \
-                patch("grab.tui.Drawings.get", side_effect=lambda *look: drawn.append(look[1:]) or picture):
+                patch("grab.tui.Drawings.get", side_effect=lambda *look: drawn.append(look[1:3]) or picture):
             app = GrabApp(url="", config={"post_preview": "true", "post_theme": "dark"})
             async with app.run_test(size=(140, 50)) as pilot:
                 app.query_one("#url").value = URL
@@ -379,9 +433,42 @@ class InTheUI(TempDirCase, unittest.IsolatedAsyncioTestCase):
                 await until(pilot, lambda: not own.value and drawn[-1] == ("dark", False))
         with patch("grab.tui.clipboard_text", return_value=""), patch("grab.omarchy.current", return_value=None):
             app = GrabApp(url="", config={"post_theme": "omarchy"})
-            async with app.run_test(size=(140, 50)):
+            async with app.run_test(size=(140, 50)) as pilot:
                 own = app.query_one("#post-omarchy", Toggle)
+                await pilot.pause()
                 self.assertEqual((own.display, own.value, app._post_theme()), (False, False, "light"))
+                self.assertFalse(app.query_one("#post", Toggle).value)
+
+    async def test_what_the_preview_shows_is_what_gets_saved(self):
+        drawn, picture = [], self.dir / "a.png"
+        magick("-size", "40x60", "xc:white", picture)
+        found = parse(described(legacy={"extended_entities": {"media": [media()]}}))
+        with patch("grab.tui.clipboard_text", return_value=""), patch("grab.preview.fetch", return_value=found), \
+                patch("grab.tui.Drawings.get", side_effect=lambda *look: drawn.append(look[2:]) or picture):
+            app = GrabApp(url="", config={"post_preview": "true"})
+            async with app.run_test(size=(80, 50)) as pilot:
+                app.query_one("#url").value = URL
+                await until(pilot, lambda: drawn == [(False, False, False)])
+                name, stats = app.query_one("#hide-name", Toggle), app.query_one("#hide-stats", Toggle)
+                self.assertLessEqual(stats.region.right, 80)
+                card, wanted = app.query_one("#frame-post"), app.query_one("#post", Toggle)
+                self.assertIn("only a preview", str(card.border_title))
+                self.assertIn("without its text", app.selected_summary())
+                app.query_one("#vault", Toggle).value = True
+                self.assertNotIn("without its text", app.selected_summary())
+                app.query_one("#vault", Toggle).value = False
+                self.assertEqual(app.build_argv(), [URL])
+                name.value = True  # choosing how it looks means wanting it
+                await until(pilot, lambda: drawn[-1] == (False, True, False) and wanted.value)
+                await until(pilot, lambda: str(card.border_title) == "the post")
+                self.assertEqual(app.build_argv(), ["--post", "--hide-name", URL])
+                stats.value = True
+                await until(pilot, lambda: drawn[-1] == (False, True, True))
+                self.assertEqual(app.build_argv(), ["--post", "--hide-name", "--hide-stats", URL])
+                self.assertIn("without name, likes and date", app.selected_summary())
+                wanted.value = False  # only the photo after all
+                await until(pilot, lambda: "only a preview" in str(card.border_title))
+                self.assertEqual(app.build_argv(), [URL])
 
     async def test_links_are_shown_in_full_and_a_gif_needs_a_video(self):
         plain = parse(described("[x] https://t.co/a", legacy={"entities": {"urls": [link("a", "e.com/lo\u2026", "https://e.com/long")]}}))

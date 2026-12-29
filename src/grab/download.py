@@ -167,6 +167,9 @@ def normalize_quality(quality: str | int) -> str:
     return q
 
 
+_UNNAMED = "cobalt_download"
+
+
 def _fetch_cobalt_file(dl_url: str, output_dir: Path, default_stem: str, default_ext: str,
                        stem_suffix: str = "", reject_images: bool = False) -> Path | None:
     """Stream one file cobalt pointed us at. Returns None when it is unusable.
@@ -189,6 +192,9 @@ def _fetch_cobalt_file(dl_url: str, output_dir: Path, default_stem: str, default
                 return None
             # Use Content-Disposition filename if available (often has username/title)
             stem = _stem_from_header(stream.headers.get("content-disposition", "")) or default_stem
+            # For a post on X that is only twitter_<number>.
+            if re.match(r"twitter_\d+", stem) and default_stem != _UNNAMED:
+                stem = default_stem
             # Not with_suffix(): titles contain dots ("Dr. Smith v1.5 interview").
             out_path = output_dir / f"{stem}{stem_suffix}{ext}"
             with open(out_path, "wb") as f:
@@ -238,7 +244,7 @@ def download_cobalt(
         return None
 
     status = data.get("status")
-    stem = sanitize_filename(title, fallback="cobalt_download")
+    stem = sanitize_filename(title, fallback=_UNNAMED)
 
     if status in ("redirect", "tunnel"):
         dl_url = data["url"]

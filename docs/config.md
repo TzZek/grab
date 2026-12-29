@@ -27,7 +27,7 @@ With `organize_by_type = true` (the default), `output_dir` is split by content k
 ```
 ~/Pictures/content/
   videos/        yt, ig reels, tt, x clips
-  images/        direct image URLs
+  images/        photos: posts with nothing but photos, and direct image URLs
   articles/      text + summary
   documents/     PDFs
   podcasts/      audio + transcripts

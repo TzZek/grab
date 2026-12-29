@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -97,6 +98,7 @@ body { width: 660px; padding: 28px; background: var(--page); color: var(--text);
        "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", "Liberation Sans", Arial, "Noto Color Emoji", sans-serif;
        -webkit-font-smoothing: antialiased; }
 .card { background: var(--card); border-radius: 20px; padding: 22px 24px 18px; box-shadow: 0 0 0 2px var(--edge, transparent); }
+.card.bare { padding: 24px; }
 .note { color: var(--soft); font-size: 14px; font-weight: 600; margin-bottom: 12px; }
 .head { display: flex; align-items: center; gap: 12px; }
 .avatar { width: 48px; height: 48px; border-radius: 50%; background: var(--fill); object-fit: cover; flex: none; }
@@ -108,7 +110,6 @@ body { width: 660px; padding: 28px; background: var(--page); color: var(--text);
 .handle { color: var(--soft); font-size: 15px; }
 .logo { width: 24px; height: 24px; align-self: flex-start; fill: var(--text); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 14px; }
-.text:empty { display: none; }
 .text b { font-weight: 400; color: var(--link); }
 .row { display: flex; gap: 4px; margin-top: 4px; }
 .media { margin-top: 14px; }
@@ -131,6 +132,7 @@ body { width: 660px; padding: 28px; background: var(--page); color: var(--text);
 .quote .head { gap: 7px; } .quote .avatar { width: 22px; height: 22px; } .quote .avatar.square { border-radius: 4px; }
 .quote .name { min-width: 0; } .quote .name svg { width: 16px; height: 16px; }
 .quote .handle { white-space: nowrap; } .quote .text { margin-top: 6px; } .quote .media, .quote .link { margin-top: 10px; }
+.card > :first-child, .quote > :first-child { margin-top: 0; }
 .when { color: var(--soft); font-size: 15px; margin-top: 14px; } .when b { color: var(--text); }
 .counts { display: flex; gap: 28px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line);
           color: var(--soft); font-size: 14px; }
@@ -179,7 +181,15 @@ def _part(part: Part, full_links: bool) -> str:
     return f"<b>{escape(part.text)}</b>" if part.is_tag else escape(part.text)
 
 
+def _nameless(post: Post) -> Post:
+    """The post without who wrote, reposted or was answered. Names in the text are part of what it says."""
+    return replace(post, name="", handle="", avatar="", badge="", reposted_by="", reply_to="",
+                   quoted=_nameless(post.quoted) if post.quoted else None)
+
+
 def _head(post: Post, images: dict[str, str], quoted: bool) -> str:
+    if not post.name:
+        return ""
     shape = "avatar square" if post.square_avatar else "avatar"
     picture = images.get(post.avatar)
     avatar = f'<img class="{shape}" src="{picture}">' if picture else f'<div class="{shape}"></div>'
@@ -242,15 +252,21 @@ def _poll(post: Post) -> str:
 def _body(post: Post, images: dict[str, str], full_links: bool, quoted: bool = False) -> str:
     text = "".join(_part(p, full_links) for p in post.parts)
     lang = f' lang="{escape(post.lang)}"' if post.lang else ""
-    return (_head(post, images, quoted) + f'<div class="text" dir="auto"{lang}>{text}</div>'
+    return (_head(post, images, quoted) + (f'<div class="text" dir="auto"{lang}>{text}</div>' if text else "")
             + _poll(post) + _media(post.media, images) + _link_preview(post, images))
 
 
-def page(post: Post, images: dict[str, str], theme: str = "light", full_links: bool = False) -> str:
+def page(post: Post, images: dict[str, str], theme: str = "light", full_links: bool = False,
+         hide_name: bool = False, hide_stats: bool = False) -> str:
     """The post as a web page that needs nothing from elsewhere.
 
     theme: "light", "dark" or what omarchy.current() returned.
+    hide_stats: leaves out the date too, so that the post ends with what it says.
     """
+    if hide_name:
+        post = _nameless(post)
+    if hide_stats:
+        post = replace(post, time=None, counts={})
     style = _CSS + (omarchy.css(theme) if theme.startswith(omarchy.NAME) else "")
     notes = [f"{escape(post.reposted_by)} reposted"] if post.reposted_by else []
     notes += [f"Replying to @{escape(post.reply_to)}"] if post.reply_to and post.reply_to != post.handle else []
@@ -262,7 +278,7 @@ def page(post: Post, images: dict[str, str], theme: str = "light", full_links: b
                      for name, icon in _ICONS.items() if name in post.counts)
     return (f'<!DOCTYPE html><html class="{escape(theme)}"><head><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; '
-            f"style-src 'unsafe-inline'\"><style>{style}</style></head><body><div class=\"card\">"
+            f"style-src 'unsafe-inline'\"><style>{style}</style></head><body><div class=\"card{'' if when or counts else ' bare'}\">"
             + "".join(f'<div class="note">{n}</div>' for n in notes) + _body(post, images, full_links) + quote
             + (f'<div class="when">{when}</div>' if when else "")
             + (f'<div class="counts">{counts}</div>' if counts else "") + "</div></body></html>")
@@ -272,9 +288,12 @@ def page(post: Post, images: dict[str, str], theme: str = "light", full_links: b
 # Picture and GIF
 # ---------------------------------------------------------------------------
 
-def _picture(browser: Browser, post: Post, images: dict[str, str], theme: str, full_links: bool) -> tuple[bytes, int]:
-    """Load the post into the browser. Returns it as a PNG, and the height of the page."""
-    browser.load(page(post, images, theme, full_links), WIDTH)
+def _picture(browser: Browser, post: Post, images: dict[str, str], *look: str | bool) -> tuple[bytes, int]:
+    """Load the post into the browser. Returns it as a PNG, and the height of the page.
+
+    look: what page() takes, in that order.
+    """
+    browser.load(page(post, images, *look), WIDTH)
     height = browser.run("Math.ceil(document.body.getBoundingClientRect().height)")
     return browser.picture(WIDTH, height, min(_SCALE, _MOST_LINES / height)), height
 
@@ -288,18 +307,19 @@ class Drawings:
         self._closed = False
         self._images: tuple[str, dict[str, str]] = ("", {})  # of the last post
 
-    def get(self, post: Post, theme: str, full_links: bool) -> Path:
+    def get(self, post: Post, theme: str, full_links: bool, hide_name: bool = False, hide_stats: bool = False) -> Path:
         with self._lock:
             if self._closed:  # while this was waiting for its turn
                 raise BrowserError("the preview was closed")
             if self._folder is None:
                 self._folder = Path(tempfile.mkdtemp(prefix="grab_drawings_"))
-            path = self._folder / f"{post.id}_{theme}{'_links' if full_links else ''}.png"
+            chosen = [word for word, on in (("links", full_links), ("noname", hide_name), ("nostats", hide_stats)) if on]
+            path = self._folder / f"{'_'.join([post.id, theme, *chosen])}.png"
             if not path.exists():
                 if self._images[0] != post.id:
                     self._images = post.id, fetch_images(post)
                 with Browser() as browser:
-                    data, _ = _picture(browser, post, self._images[1], theme, full_links)
+                    data, _ = _picture(browser, post, self._images[1], theme, full_links, hide_name, hide_stats)
                 self._folder.mkdir(mode=0o700, exist_ok=True)  # /tmp may have been cleaned up meanwhile
                 with partial(path) as part:
                     part.write_bytes(data)
@@ -314,12 +334,13 @@ class Drawings:
 
 
 def draw(post: Post, picture: Path, gif: Path | None = None, theme: str = "light", full_links: bool = False,
-         start: float = 0, seconds: float = 3, fps: int = 15, max_bytes: int | None = None) -> None:
+         start: float = 0, seconds: float = 3, fps: int = 15, max_bytes: int | None = None,
+         hide_name: bool = False, hide_stats: bool = False) -> None:
     """Save the post as a PNG, and with gif also as a GIF in which its videos play."""
     log("drawing the post...")
     with temp_dir("grab_post_") as tmp:
         with Browser() as browser:
-            data, height = _picture(browser, post, fetch_images(post), theme, full_links)
+            data, height = _picture(browser, post, fetch_images(post), theme, full_links, hide_name, hide_stats)
             if gif:
                 scale = min(_GIF_WIDTH / WIDTH, _MOST_LINES / height)
                 boxes = browser.run("[...document.querySelectorAll('.moves')].map(e => e.getBoundingClientRect())"

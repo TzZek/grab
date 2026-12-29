@@ -21,6 +21,21 @@ grab "https://youtube.com/watch?v=xyz" --summarize
 grab "https://youtube.com/watch?v=xyz" --vault
 ```
 
+### Long videos on X
+
+```bash
+grab "https://x.com/name/status/123" --vault       # keeps the video too
+grab "https://x.com/name/status/123" --vault -a    # only the sound, a much smaller download
+```
+
+X has no subtitles to take over, so grab always listens to these itself. If the post lists
+chapters (`12:30 Why it broke`), the summary uses them.
+
+How accurate is it? With `whisper.cpp` and `large-v3-turbo`, a 52-minute interview matched the
+transcript its makers published in 98.5% of the words. Names are the most common mistake. The
+transcript does not say who is speaking, so in an interview, check who said something before you
+quote it from the summary.
+
 ## Transcribe
 
 Extract speech-to-text from videos. Tries free subtitle extraction first, falls back to local whisper models.

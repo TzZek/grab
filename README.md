@@ -67,6 +67,8 @@ Only the picture: `--post`
 
 Dark, as shown here: add `--post-theme dark`
 
+Just the words and the photo: add `--hide-name --hide-stats`
+
 Needs Chromium, Chrome or Brave. [More about posts](docs/posts.md)
 
 <br clear="right">

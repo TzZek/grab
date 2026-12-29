@@ -105,6 +105,20 @@ class Media(CliCase):
         self.assertEqual([Path(i["path"]).read_bytes() for i in first], before)
         self.assertEqual(len(self.saved()), 4)
 
+    def test_a_post_with_nothing_but_photos_goes_to_the_images(self):
+        self.make_video()
+        photo = self.dir / "a.jpg"
+        magick("-size", "20x20", "xc:red", photo)
+        for flags, result, folder in (((), probe(photo), "images"), ((), [probe(photo)] * 2, "images"),
+                                      ((), [probe(photo), probe(self.video)], "videos"),  # a post stays together
+                                      ((), probe(self.video), "videos"), (("-d", str(self.dir / "mine")), probe(photo), "mine")):
+            saved = self.run_cli("--again", *flags, result=result)
+            for info in saved if isinstance(result, list) else [saved]:
+                self.assertEqual(Path(info["path"]).parent.name, folder)
+        found = self.run_cli()  # known from before
+        self.assertEqual(Path(found["path"]).parent.name, "videos")
+        self.download.assert_not_called()
+
 
 class Pipeline(CliCase):
     def test_podcast_goes_to_the_podcast_folder(self):

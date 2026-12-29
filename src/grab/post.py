@@ -18,10 +18,22 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 from grab import vlog
+from grab.clip import parse_time
 
 _POST_RE = re.compile(
     r"^https?://(?:(?:www|m|mobile)\.)?(?:x|twitter)\.com/(?:i/web|i|\w+)/status(?:es)?/(\d+)(?:[/?#]|$)",
     re.IGNORECASE)
+
+
+# "12:30 Why it broke", also with brackets or a dash around the time.
+_CHAPTER_RE = re.compile(r"^[^\w\n]{0,4}(\d{1,2}(?::\d{2}){1,2})\b[\s)\]|:.\u2013\u2014-]*(\S.*)$", re.MULTILINE)
+
+
+def chapters(text: str) -> list[dict]:
+    """The chapters people list under a long video, or [] if the text has no such list."""
+    found = [{"start_time": parse_time(time), "title": title.strip()} for time, title in _CHAPTER_RE.findall(text)]
+    starts = [c["start_time"] for c in found]
+    return found if len(found) > 2 and starts == sorted(set(starts)) else []
 
 
 class PostError(RuntimeError):
