@@ -28,6 +28,8 @@ DEFAULTS = {
     "transcribe_backend": "faster-whisper",
     "transcribe_model": "base",
     "transcribe_language": "",
+    # Say who is speaking, if NeMo-Speech is installed (docs/new-machine.md).
+    "speaker_names": "true",
     "summarize_backend": "ollama",
     "summarize_model": "",
     "summarize_prompt": "",

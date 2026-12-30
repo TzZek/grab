@@ -16,6 +16,8 @@ cookies_from_browser = "brave"
 # Transcription: whisper.cpp built with Vulkan (see docs/new-machine.md)
 transcribe_backend = "whisper.cpp"
 transcribe_model = "large-v3-turbo"
+# Who says what in interviews; needs NeMo-Speech (see docs/new-machine.md)
+speaker_names = "true"
 
 # Summaries: local Ollama
 summarize_backend = "ollama"

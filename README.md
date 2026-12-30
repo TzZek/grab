@@ -161,7 +161,7 @@ in Docker on your own computer. For posts that only open when you are logged in,
 - **[Downloading](docs/downloading.md)**: quality, size limits, clips, images, articles
 - **[The form](docs/ui.md)**: keys, preview, queue, playlists
 - **[Posts on X](docs/posts.md)**: themes, GIFs, full links
-- **[Notes](docs/notes.md)**: transcripts, summaries, tags, Obsidian
+- **[Notes](docs/notes.md)**: transcripts, who said what, summaries, tags, Obsidian
 - **[Logins](docs/cobalt.md)**: content that needs an account
 - **[Settings](docs/config.md)**: folders, defaults, profiles, scripts
 - **[Full setup](docs/new-machine.md)**: every step on a new computer, and updating safely

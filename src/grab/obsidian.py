@@ -200,31 +200,34 @@ def _remove_stale_notes(vault_path: Path, dest_dir: Path, url: str, keep: Path,
 
 def timed_paragraphs(segments: list[dict], meta: dict) -> str:
     """A transcript in paragraphs of about half a minute, each starting with
-    its time, which links to that moment where the site can do that."""
+    its time, which links to that moment where the site can do that. If the
+    speakers are known, each turn is a paragraph and starts with the name."""
     clip = meta.get("clip") or {}
     url = clip.get("source") or meta.get("webpage_url") or meta.get("original_url") or meta.get("source") or ""
     offset = clip.get("start") or 0  # times in a clip start at zero
-    paragraphs: list[tuple[float, list[str]]] = []
-    ended = 0.0
+    paragraphs: list[tuple[float, str, list[str]]] = []
+    ended, speaker = 0.0, ""
     for segment in segments:
         text = segment["text"].strip()
         if not text:
             continue
-        start = segment["start"]
-        if paragraphs:
-            length, said = start - paragraphs[-1][0], paragraphs[-1][1]
+        start, who = segment["start"], segment.get("speaker") or ""
+        if not paragraphs or who != speaker:
+            paragraphs.append((start, who, []))
+            speaker = who
+        else:
+            length, said = start - paragraphs[-1][0], paragraphs[-1][2]
             finished = said[-1].endswith((".", "?", "!", "\u3002", "\uff1f", "\uff01"))
             if length >= 60 or (length >= 30 and finished) or (length >= 10 and start - ended > 3):
-                paragraphs.append((start, []))
-        else:
-            paragraphs.append((start, []))
-        paragraphs[-1][1].append(text)
+                paragraphs.append((start, "", []))
+        paragraphs[-1][2].append(text)
         ended = segment["end"]
     out = []
-    for start, said in paragraphs:
+    for start, who, said in paragraphs:
         time = clock(int(start + offset))
         link_to = moment_url(url, start + offset)
-        out.append((f"[{time}]({link_to})" if link_to else f"**{time}**") + " " + " ".join(said))
+        out.append(" ".join([f"[{time}]({link_to})" if link_to else f"**{time}**",
+                             *([f"**{who}:**"] if who else []), *said]))
     return "\n\n".join(out)
 
 

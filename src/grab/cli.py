@@ -319,7 +319,7 @@ def _retitle(note_meta: dict, summary: str, args: argparse.Namespace, config: di
     are stable and hand-corrected titles survive.
     """
     from grab.obsidian import existing_retitle, load_video_metadata
-    from grab.summarize import generate_title
+    from grab.summarize import generate_title, model_settings
 
     # The title may only exist in the yt-dlp sidecar at this point.
     original = note_meta.get("title") or (load_video_metadata(media_path).get("title") if media_path else "") or ""
@@ -327,10 +327,7 @@ def _retitle(note_meta: dict, summary: str, args: argparse.Namespace, config: di
     kept = existing_retitle(dest_dir, url) if dest_dir else ""
     new_title = kept or generate_title(
         summary=summary, original_title=original,
-        backend=args.summarize_backend or config.get("summarize_backend", "ollama"),
-        model=args.summarize_model or config.get("summarize_model", ""),
-        api_base=config.get("summarize_api_base", ""),
-        api_key=config.get("summarize_api_key", ""),
+        **model_settings(config, args.summarize_backend, args.summarize_model),
         meta=note_meta, kind=kind,
         max_chars=int(config.get("note_title_max", "60") or 60),
     )
@@ -348,24 +345,21 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
                         output_path: Path, meta: dict | None = None,
                         media_path: Path | None = None, segments: list[dict] | None = None) -> None:
     """Shared summarize → obsidian pipeline for all content types."""
-    from grab.summarize import get_default_prompt
+    from grab import speakers
+    from grab.summarize import get_default_prompt, model_settings
     from grab.summarize import summarize as run_summarize
 
     prompt_type = {"pdf-note": "document", "article-note": "article",
                    "podcast-note": "podcast", "video-note": "video"}.get(content_type, "video")
-    prompt = config.get("summarize_prompt") or get_default_prompt(prompt_type)
+    prompt = config.get("summarize_prompt") or get_default_prompt(prompt_type, bool(speakers.people(segments)))
     do_auto_tags = _is_truthy(config.get("auto_tags", "true"))
     taxonomy = config.get("auto_tags_taxonomy", "")
     s_info = run_summarize(
-        text=text,
-        backend=args.summarize_backend or config.get("summarize_backend", "ollama"),
-        model=args.summarize_model or config.get("summarize_model", ""),
-        prompt=prompt, output_path=output_path,
-        api_base=config.get("summarize_api_base", ""),
-        api_key=config.get("summarize_api_key", ""),
+        text=text, prompt=prompt, output_path=output_path,
+        **model_settings(config, args.summarize_backend, args.summarize_model),
         taxonomy=taxonomy, auto_tags=do_auto_tags,
         meta=meta,
-        num_ctx=int(config.get("summarize_num_ctx", "32768") or 32768),
+        num_ctx=_num_ctx(config),
         tags_backend=config.get("tags_backend", "llm"),
         tags_api_base=config.get("tags_api_base", ""),
         tags_model=config.get("tags_model", ""),
@@ -401,6 +395,10 @@ def _summarize_to_vault(text: str, url: str, args: argparse.Namespace, config: d
         )
         if not args.json:
             print_link(vault, note_path)
+
+
+def _num_ctx(config: dict) -> int:
+    return int(config.get("summarize_num_ctx", "32768") or 32768)
 
 
 def _transcribe(path: Path, url: str, args: argparse.Namespace, config: dict, meta: dict, try_subs: bool):
@@ -452,9 +450,17 @@ def _run_transcribe_summarize(final_path: Path, url: str, args: argparse.Namespa
     if not args.json:
         log(f"transcript: {len(t_info.text)} chars via {t_info.source}")
 
+    from grab import speakers
+    if _is_truthy(config.get("speaker_names", "true")):
+        from grab.summarize import model_settings
+        # The same context size as for the summary, so Ollama loads the model only once.
+        model = {**model_settings(config, args.summarize_backend, args.summarize_model), "num_ctx": _num_ctx(config)}
+        speakers.add(t_info, final_path, meta, model if do_summarize or speakers.is_private(model) else None)
+
     if do_summarize:
+        named = speakers.people(t_info.segments)
         _summarize_to_vault(
-            text=t_info.text, url=url, args=args, config=config,
+            text=speakers.spoken(t_info.segments) if named else t_info.text, url=url, args=args, config=config,
             content_type=content_type, folder_key=folder_key,
             default_folder=default_folder, output_path=final_path.with_suffix(".summary.md"),
             media_path=final_path, meta=meta, segments=t_info.segments,

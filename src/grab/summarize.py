@@ -24,6 +24,14 @@ from grab.util import add_folder_paths, parse_srt
 
 DEFAULT_OLLAMA_MODEL = "llama3.2"  # when no summarize_model is configured
 
+# About transcripts, depending on whether grab knows who is speaking.
+_WITHOUT_SPEAKERS = """- The transcript is made by speech recognition and does not say who is speaking. Work that out from the context
+  - A question, rumor, report or letter that an interviewer brings up is not a claim by the guest: say who it comes from
+"""
+_WITH_SPEAKERS = """- The transcript is made by speech recognition. Each paragraph starts with who is speaking
+  - What an interviewer says, asks or has heard is not a claim by the guest: say who it comes from
+"""
+
 DEFAULT_PROMPT = """You are summarizing a video transcript into a thorough reference note.
 
 Rules:
@@ -109,9 +117,21 @@ _PROMPTS = {
 }
 
 
-def get_default_prompt(content_type: str = "video") -> str:
-    """Return the default summarization prompt for a content type."""
-    return _PROMPTS.get(content_type, DEFAULT_PROMPT)
+def get_default_prompt(content_type: str = "video", speakers: bool = False) -> str:
+    """Return the default summarization prompt for a content type.
+
+    speakers: the transcript says who is speaking.
+    """
+    prompt = _PROMPTS.get(content_type, DEFAULT_PROMPT)
+    return prompt.replace(_WITHOUT_SPEAKERS, _WITH_SPEAKERS) if speakers else prompt
+
+
+def model_settings(config: dict, backend: str | None = None, model: str | None = None) -> dict:
+    """Which model writes, for summarize() and the backends. backend and model override the config."""
+    return {"backend": backend or config.get("summarize_backend", "ollama"),
+            "model": model or config.get("summarize_model", ""),
+            "api_base": config.get("summarize_api_base", ""),
+            "api_key": config.get("summarize_api_key", "")}
 
 
 # Ollama sizes the KV cache from num_ctx, not from the prompt, and silently
@@ -518,7 +538,8 @@ class _StreamProgress:
 # Backends
 # ---------------------------------------------------------------------------
 
-def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, **_) -> str:
+def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX,
+                      temperature: float | None = None, **_) -> str:
     try:
         import ollama
     except ImportError:
@@ -534,7 +555,7 @@ def _summarize_ollama(prompt: str, model: str, num_ctx: int = DEFAULT_NUM_CTX, *
             messages=[{"role": "user", "content": prompt}],
             stream=True,
             think=False,
-            options={"num_ctx": num_ctx},
+            options={"num_ctx": num_ctx, **({} if temperature is None else {"temperature": temperature})},
         )
         for chunk in stream:
             content = chunk.get("message", {}).get("content", "")
@@ -731,9 +752,14 @@ def summarize_file(
         text = parse_srt(content)
     elif input_path.suffix == ".json":
         try:
-            text = json.loads(content).get("text", content)
+            data = json.loads(content)
         except json.JSONDecodeError:
-            text = content
+            data = {}
+        text = data.get("text", content)
+        from grab import speakers
+        if speakers.people(data.get("segments")):
+            text = speakers.spoken(data["segments"])
+            prompt = prompt or get_default_prompt(speakers=True)
     else:
         text = content
 

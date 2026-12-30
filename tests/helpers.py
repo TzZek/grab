@@ -16,6 +16,8 @@ from grab import history
 # Keeps the tests out of the user's own download history.
 os.environ["XDG_DATA_HOME"] = _data = tempfile.mkdtemp(prefix="grab_test_")
 atexit.register(shutil.rmtree, _data, ignore_errors=True)
+# The same on every computer, also where the program for speaker names is installed.
+os.environ["NEMO_SPEECH_BIN"] = "/none"
 
 
 def ffmpeg(*args) -> None:

@@ -11,6 +11,8 @@ grab puts a form and a workflow around other people's work. Most of all:
 - [FFmpeg](https://ffmpeg.org) and [ImageMagick](https://imagemagick.org) cut, convert and compress
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and
   [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT) transcribe
+- [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (Apache-2.0) with NVIDIA's
+  [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) model (OpenMDW-1.1) hears who is speaking
 - [Ollama](https://github.com/ollama/ollama) (MIT) runs the models for summaries, and
   [Kev](https://github.com/jaredpalmer/kev) (Apache-2.0) picks the tags
 - [Textual](https://github.com/Textualize/textual) (MIT) draws the UI,

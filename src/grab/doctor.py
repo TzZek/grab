@@ -84,6 +84,21 @@ def _cobalt(cfg: dict) -> tuple[str, str, str]:
     return OK, "cobalt", "starts in Docker when a download needs it"
 
 
+def _speakers() -> tuple[str, str, str]:
+    from grab.speakers import find_program, model_path
+    program, model = find_program(), model_path()
+    if not program:
+        return WARN, "speaker names", "NeMo-Speech not installed; transcripts will not say who is speaking (see docs/new-machine.md)"
+    if not model.exists():
+        return WARN, "speaker names", f"{model} missing (see docs/new-machine.md)"
+    try:
+        result = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=10)
+        problem = (result.stderr.strip().splitlines() or ["unknown error"])[-1] if result.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problem = str(e)
+    return (WARN, "speaker names", f"{program} does not run: {problem}") if problem else (OK, "speaker names", program)
+
+
 def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     """Return (status, name, detail) rows."""
     rows: list[tuple[str, str, str]] = []
@@ -145,6 +160,9 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
             str(model) if model.exists() else f"{model} missing; download ggml-{t_model}.bin")
     elif t_backend:
         add(OK, "transcription", f"{t_backend} ({t_model})")
+
+    if str(cfg.get("speaker_names", "true")).lower() != "false":
+        add(*_speakers())
 
     # --- summarization ---
     s_backend = cfg.get("summarize_backend", "")

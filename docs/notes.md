@@ -32,9 +32,7 @@ X has no subtitles to take over, so grab always listens to these itself. If the 
 chapters (`12:30 Why it broke`), the summary uses them.
 
 How accurate is it? With `whisper.cpp` and `large-v3-turbo`, a 52-minute interview matched the
-transcript its makers published in 98.5% of the words. Names are the most common mistake. The
-transcript does not say who is speaking, so in an interview, check who said something before you
-quote it from the summary.
+transcript its makers published in 98.5% of the words. Names are the most common mistake.
 
 ## Transcribe
 
@@ -93,6 +91,35 @@ grab looks for `whisper-cli` on PATH (override with `WHISPER_CPP_BIN`) and for
 models in `~/.local/share/whisper.cpp/ggml-<model>.bin` (override with
 `WHISPER_CPP_MODEL`). Audio is converted to 16 kHz WAV with ffmpeg first, so
 any container works.
+
+### Who is speaking
+
+For interviews and podcasts, grab can write who says what:
+
+```markdown
+[0:00](https://www.youtube.com/watch?v=xyz&t=0s) **Ann Lee:** Welcome back. Joining me is Bo Kim, who built it.
+
+[0:06](https://www.youtube.com/watch?v=xyz&t=6s) **Bo Kim:** Thank you for having me.
+```
+
+This needs one more program, NeMo-Speech, and its small model (126 MB together): see
+[Setting up another machine](new-machine.md#5-models). Once they are there, it happens by itself with every
+transcript of two or more people. It runs on your own computer, and an hour of talk takes a few seconds.
+
+1. **NeMo-Speech** hears which voice speaks when.
+2. **The summary model** works out whose voices those are, from what people say ("joining me is Bo Kim") and from the
+   title and description. grab only uses a name that really occurs there. Everyone else stays `Speaker 1`.
+
+The summary then knows who said what. With only `--transcribe`, names are looked up if your summary model runs
+in Ollama on your own computer; grab does not send a transcript to an online service unless you ask for a summary.
+
+How accurate is it? In a 52-minute interview, 99.4% of the words got the right speaker, and in a 111-minute episode
+with five hosts, 97.9%, compared with the transcripts their makers published. The mistakes are mostly short
+remarks while someone else is talking. A name can be misspelled if it is only heard, never written. Summaries
+can still mix up who said something, so check the transcript before you quote someone.
+
+In `.transcript.json`, each segment has a `speaker`. The `.srt` stays without names. To turn it off:
+`grab config set speaker_names false`.
 
 ## Summarize
 

@@ -68,6 +68,28 @@ echo "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69  $HOME/.l
 If cmake cannot find SPIR-V headers, install `spirv-headers` (or build
 SPIRV-Headers into `~/.local` and add `-DCMAKE_CXX_FLAGS=-I$HOME/.local/include`).
 
+**Speaker names: NeMo-Speech** (optional; writes [who says what](notes.md#who-is-speaking) in interviews and podcasts)
+
+NVIDIA's program (Apache 2.0) and speaker model (OpenMDW 1.1), 126 MB together. This installs them only if
+both have the right checksum:
+
+```bash
+mkdir -p ~/.local/share/nemo-speech ~/.local/bin && cd ~/.local/share/nemo-speech
+curl -L -o program.tar.gz \
+  https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.4.0/nemo-speech-0.4.0-linux-x86_64-vulkan.tar.gz
+curl -L -o Nemotron-3-Diarization.q8_0.gguf \
+  https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/Nemotron-3-Diarization.q8_0.gguf
+sha256sum -c <<'EOF' && tar xzf program.tar.gz --strip-components=1 && ln -sf "$PWD/bin/nemo-speech" ~/.local/bin/nemo-speech
+b142c2091143622086aeff41dbef3981de402b8b104d5aa5de0f233e6fff6dcd  program.tar.gz
+08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1  Nemotron-3-Diarization.q8_0.gguf
+EOF
+rm program.tar.gz
+```
+
+It uses the graphics card through Vulkan, or else the processor, which is also fast enough. It stays offline:
+grab gives it the model as a file. To remove it, delete `~/.local/share/nemo-speech` and `~/.local/bin/nemo-speech`.
+Installed somewhere else? Set `NEMO_SPEECH_BIN` and `NEMO_SPEECH_MODEL`.
+
 **Summaries: Ollama**
 
 ```bash
@@ -87,6 +109,7 @@ ollama pull qwen3.8:27b        # about 17 GB
 | qwen3.8:27b | about 17 GB |
 | Kev-9B | about 12 GB |
 | whisper large-v3-turbo | under 2 GB |
+| speaker model | about 1 GB, for a few seconds |
 
 On a machine with an integrated AMD GPU the models use system RAM. Make sure
 the GPU is allowed a large enough share (BIOS UMA setting or the kernel's GTT

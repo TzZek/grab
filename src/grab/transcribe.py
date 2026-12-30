@@ -34,7 +34,7 @@ class TranscriptInfo:
     language: str | None = None
     srt_path: str | None = None
     json_path: str | None = None
-    segments: list[dict] = field(default_factory=list)  # {"start", "end", "text"}
+    segments: list[dict] = field(default_factory=list)  # {"start", "end", "text"}, and "speaker" if known
 
     def to_dict(self) -> dict:
         data = {k: v for k, v in asdict(self).items() if v is not None and k != "segments"}
@@ -110,6 +110,18 @@ def _fill_gaps(segments: list[dict], duration: float, prompt: str,
     found = [s for s in _as_dicts(listen(gaps))
              if s["text"].strip() and any(a <= (s["start"] + s["end"]) / 2 <= b for a, b in gaps)]
     return sorted([*segments, *found], key=lambda s: s["start"])
+
+
+def to_wav(source: Path, target: Path) -> None:
+    """The sound of any audio or video file as 16 kHz mono PCM, which is all that
+    whisper.cpp and NeMo-Speech read on their own."""
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
+         "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(target)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed to extract audio:\n{result.stderr}")
 
 
 def _flat(gaps: list[tuple[float, float]]) -> list[float]:
@@ -291,16 +303,8 @@ def _transcribe_whisper_cpp(input_path: Path, output_dir: Path, model: str, lang
     log(f"transcribing with whisper.cpp (model={model})...")
     with tempfile.TemporaryDirectory(prefix="grab_wcpp_") as tmp:
         tmp_dir = Path(tmp)
-        # whisper.cpp only decodes 16 kHz mono PCM on its own; let ffmpeg
-        # handle whatever container/codec the download came in.
         wav = tmp_dir / "audio.wav"
-        conv = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(input_path),
-             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav)],
-            capture_output=True, text=True,
-        )
-        if conv.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed to extract audio:\n{conv.stderr}")
+        to_wav(input_path, wav)
 
         def run(files: list[Path], lang: str, prompt: str = "") -> tuple[list[list[dict]], str | None]:
             """The segments of each file, and the language of the first."""
@@ -465,12 +469,18 @@ def main() -> None:
     args = parser.parse_args()
 
     from grab.obsidian import load_video_metadata
+    meta = load_video_metadata(Path(args.input))
     result = transcribe(
         input_path=args.input, backend=args.backend, model=args.model,
         language=args.language, output_dir=args.output_dir, url=args.url,
         try_subs_first=not args.no_subs,
-        initial_prompt=metadata_prompt(load_video_metadata(Path(args.input))),
+        initial_prompt=metadata_prompt(meta),
     )
+    if str(config.get("speaker_names", "true")).lower() != "false":
+        from grab import speakers
+        from grab.summarize import model_settings
+        model = model_settings(config)
+        speakers.add(result, Path(args.input), meta, model if speakers.is_private(model) else None)
     print(result.to_json())
 
 

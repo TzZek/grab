@@ -45,6 +45,7 @@ Set `organize_by_type = false` to keep everything flat. Passing `-d/--dir` on a 
 grab config set transcribe_backend faster-whisper    # STT backend (faster-whisper/whisper.cpp/whisper/mlx-whisper)
 grab config set transcribe_model base                # whisper model (base/small/medium/large-v3-turbo/large-v3)
 grab config set transcribe_language ""               # auto-detect, or set "en", "ja", etc.
+grab config set speaker_names true                   # say who is speaking, if NeMo-Speech is installed
 ```
 
 ## Summarization settings
